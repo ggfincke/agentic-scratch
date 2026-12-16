@@ -191,7 +191,10 @@ payload, 50 MiB `.sb3`, and 256 MiB estimated decoded costume memory by
 default; build limits may raise each up to its hard ceiling. Sequential
 preparation also caps each frame at sixteen transforms, live decoded buffers at
 128 MiB, and each job at 268,435,456 pixel visits. Shared payloads and repeated
-costume references have distinct accounting; bulk builds use one global budget.
+costume references have distinct accounting. Bulk builds use one global budget.
+PNG batches snapshot up to 100 MiB of source bytes before worker dispatch.
+Reuse the same byte array for repeated slices of a sheet to count it once.
+Each frame still consumes its own pixel and output budget in input order.
 
 ## Playtesting and inspection
 

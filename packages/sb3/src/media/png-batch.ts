@@ -2,7 +2,7 @@
 // public PNG pipeline identity, bounded parallel batching & verified frame cache
 
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +15,8 @@ import {
   AssetPipelineErrorV2,
   AssetPipelineJobV2,
   AssetPreprocessingBudgetV2,
+  PNG_CANONICAL_ENCODING_V3,
+  PNG_PIPELINE_TAG_V3,
   type AssetPipelineLimitsV2,
   type PngPivotV2,
   type PngRectangleV2,
@@ -29,19 +31,12 @@ import type {
   PngBatchWorkerResponseV1,
 } from './png-batch-worker.js'
 
-export const PNG_PIPELINE_TAG_V3 = 'png-preprocessing-v3'
+export {
+  PNG_CANONICAL_ENCODING_V3,
+  PNG_PIPELINE_TAG_V3,
+} from './asset-pipeline.js'
 export const PNG_FRAME_CACHE_VERSION = 1
 export const MAX_PNG_BATCH_WORKERS = 32
-
-export const PNG_CANONICAL_ENCODING_V3 = Object.freeze({
-  bitDepth: 8,
-  colorType: 6,
-  inputColorType: 6,
-  inputHasAlpha: true,
-  filterType: 0,
-  deflateLevel: 9,
-  deflateStrategy: 0,
-} as const)
 
 export type PngBitmapResolutionV1 = 1 | 2
 
@@ -505,6 +500,46 @@ export function pngFrameCacheKey(
   )
 }
 
+function chargeFrameIntoBudget(
+  frame: Pick<PreparedPngBatchFrameV1, 'bytes' | 'costs'>,
+  budget: AssetPreprocessingBudgetV2,
+  currentOutputBytes: number
+): { outputBytes: number; peakDecodedBytes: number }
+{
+  if (!frame || !(frame.bytes instanceof Uint8Array) || !frame.costs)
+  {
+    return invalid('prepared frame must include bytes & costs')
+  }
+  if (
+    !Number.isSafeInteger(frame.costs.outputBytes) ||
+    frame.costs.outputBytes !== frame.bytes.byteLength
+  )
+  {
+    return invalid('prepared frame outputBytes cost must match bytes length')
+  }
+  budget.chargePixelVisits(frame.costs.pixelVisits)
+  if (
+    !Number.isSafeInteger(frame.costs.peakDecodedBytes) ||
+    frame.costs.peakDecodedBytes < 0 ||
+    frame.costs.peakDecodedBytes > budget.limits.maxDecodedWorkingBytes
+  )
+  {
+    throw new AssetPipelineErrorV2(
+      ASSET_PIPELINE_CODES_V2.budgetExceeded,
+      `preprocessing live decoded buffers exceed ${budget.limits.maxDecodedWorkingBytes} bytes`
+    )
+  }
+  const outputBytes = currentOutputBytes + frame.bytes.byteLength
+  if (outputBytes > DEFAULT_SB3_LIMITS.maxTotalAssetBytes)
+  {
+    throw new AssetPipelineErrorV2(
+      ASSET_PIPELINE_CODES_V2.budgetExceeded,
+      'cumulative encoded preprocessing outputs exceed the existing archive asset limit'
+    )
+  }
+  return { outputBytes, peakDecodedBytes: frame.costs.peakDecodedBytes }
+}
+
 export function chargePngBatchBudget(
   frames: readonly Pick<PreparedPngBatchFrameV1, 'bytes' | 'costs'>[],
   limits: Partial<AssetPipelineLimitsV2> = {}
@@ -526,38 +561,9 @@ export function chargePngBatchBudget(
   let peakDecodedBytes = 0
   for (const frame of frames)
   {
-    if (!frame || !(frame.bytes instanceof Uint8Array) || !frame.costs)
-    {
-      return invalid('prepared frame must include bytes & costs')
-    }
-    if (
-      !Number.isSafeInteger(frame.costs.outputBytes) ||
-      frame.costs.outputBytes !== frame.bytes.byteLength
-    )
-    {
-      return invalid('prepared frame outputBytes cost must match bytes length')
-    }
-    if (
-      !Number.isSafeInteger(frame.costs.peakDecodedBytes) ||
-      frame.costs.peakDecodedBytes < 0 ||
-      frame.costs.peakDecodedBytes > budget.limits.maxDecodedWorkingBytes
-    )
-    {
-      throw new AssetPipelineErrorV2(
-        ASSET_PIPELINE_CODES_V2.budgetExceeded,
-        `preprocessing live decoded buffers exceed ${budget.limits.maxDecodedWorkingBytes} bytes`
-      )
-    }
-    budget.chargePixelVisits(frame.costs.pixelVisits)
-    outputBytes += frame.bytes.byteLength
-    if (outputBytes > DEFAULT_SB3_LIMITS.maxTotalAssetBytes)
-    {
-      throw new AssetPipelineErrorV2(
-        ASSET_PIPELINE_CODES_V2.budgetExceeded,
-        'cumulative encoded preprocessing outputs exceed the existing archive asset limit'
-      )
-    }
-    peakDecodedBytes = Math.max(peakDecodedBytes, frame.costs.peakDecodedBytes)
+    const charged = chargeFrameIntoBudget(frame, budget, outputBytes)
+    outputBytes = charged.outputBytes
+    peakDecodedBytes = Math.max(peakDecodedBytes, charged.peakDecodedBytes)
   }
   return Object.freeze({
     preparedFrames: frames.length,
@@ -570,9 +576,75 @@ export function chargePngBatchBudget(
 async function atomicWrite(path: string, bytes: Uint8Array): Promise<void>
 {
   await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  await writeFile(temporary, bytes)
-  await rename(temporary, path)
+  const temporary = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
+  let created = false
+  try
+  {
+    const handle = await open(temporary, 'wx')
+    created = true
+    try
+    {
+      await handle.writeFile(bytes)
+    }
+    finally
+    {
+      await handle.close()
+    }
+    await rename(temporary, path)
+    created = false
+  }
+  finally
+  {
+    if (created)
+    {
+      await rm(temporary, { force: true }).catch(() =>
+      {})
+    }
+  }
+}
+
+// reserve across the whole operation, including failures before the first write
+class PngCacheSlots
+{
+  readonly #waiting: Array<() => void> = []
+  #available: number
+  #closed = false
+
+  constructor(capacity: number)
+  {
+    this.#available = capacity
+  }
+
+  async run<T>(operation: () => Promise<T>): Promise<T>
+  {
+    if (this.#closed) return invalid('PNG frame cache is closed')
+    if (this.#available > 0)
+    {
+      this.#available -= 1
+    }
+    else
+    {
+      await new Promise<void>((resume) => this.#waiting.push(resume))
+      if (this.#closed) return invalid('PNG frame cache is closed')
+    }
+    try
+    {
+      return await operation()
+    }
+    finally
+    {
+      // hand off the reserved slot directly so new misses cannot jump the queue
+      const next = this.#waiting.shift()
+      if (next) next()
+      else this.#available += 1
+    }
+  }
+
+  close(): void
+  {
+    this.#closed = true
+    for (const resume of this.#waiting.splice(0)) resume()
+  }
 }
 
 function pngIhdrDimensions(
@@ -943,10 +1015,14 @@ class PngWorkerPool
   }
 }
 
-function prepareInputSnapshot(
-  input: PngBatchFrameInputV1,
-  limits: Readonly<AssetPipelineLimitsV2>
-): {
+interface SourceSnapshotEntry
+{
+  snapshot: Buffer
+  sourceSha256: string
+}
+
+interface PreparedInputSnapshot
+{
   snapshot: Buffer
   sourceSha256: string
   slice: PngRectangleV2 | undefined
@@ -954,6 +1030,57 @@ function prepareInputSnapshot(
   transforms: PngTransformV2[]
   bitmapResolution: PngBitmapResolutionV1
 }
+
+interface InternalPngFrameCacheHandle
+{
+  readonly workers: number
+  readonly limits: Readonly<AssetPipelineLimitsV2>
+  getPrepared(
+    prepared: PreparedInputSnapshot,
+    callerLimits?: Readonly<AssetPipelineLimitsV2>,
+    expectedKey?: string
+  ): Promise<PreparedPngBatchFrameV1>
+}
+
+// private handle table so preparePngBatch reuses only internally owned snapshots
+const internalCaches = new WeakMap<
+  PngFrameCacheV1,
+  InternalPngFrameCacheHandle
+>()
+
+function stricterLimits(
+  base: Readonly<AssetPipelineLimitsV2>,
+  override?: Readonly<AssetPipelineLimitsV2>
+): Readonly<AssetPipelineLimitsV2>
+{
+  if (override === undefined) return base
+  return Object.freeze({
+    maxTransformsPerFrame: Math.min(
+      base.maxTransformsPerFrame,
+      override.maxTransformsPerFrame
+    ),
+    maxDecodedWorkingBytes: Math.min(
+      base.maxDecodedWorkingBytes,
+      override.maxDecodedWorkingBytes
+    ),
+    maxPixelVisits: Math.min(base.maxPixelVisits, override.maxPixelVisits),
+  })
+}
+
+function inFlightKey(
+  key: string,
+  limits: Readonly<AssetPipelineLimitsV2>
+): string
+{
+  return `${key}:${limits.maxTransformsPerFrame}:${limits.maxDecodedWorkingBytes}:${limits.maxPixelVisits}`
+}
+
+function prepareInputSnapshot(
+  input: PngBatchFrameInputV1,
+  limits: Readonly<AssetPipelineLimitsV2>,
+  reuseSnapshots?: Map<Uint8Array, SourceSnapshotEntry>,
+  reserveSnapshot?: (byteLength: number) => void
+): PreparedInputSnapshot
 {
   if (!input || typeof input !== 'object')
   {
@@ -975,18 +1102,7 @@ function prepareInputSnapshot(
   {
     return invalid('expected source SHA-256 must be lowercase hexadecimal')
   }
-  const snapshot = Buffer.from(input.bytes)
-  const sourceSha256 = sha256Hex(snapshot)
-  if (
-    input.expectedSourceSha256 !== undefined &&
-    sourceSha256 !== input.expectedSourceSha256
-  )
-  {
-    throw new AssetPipelineErrorV2(
-      ASSET_PIPELINE_CODES_V2.sourceChanged,
-      'PNG source bytes differ from the expected SHA-256'
-    )
-  }
+  // validate cheap metadata & transform limits before copying or hashing source bytes
   const bitmapResolution = parseBitmapResolution(input.bitmapResolution)
   const slice =
     input.slice === undefined ? undefined : canonicalRectangle(input.slice)
@@ -1003,7 +1119,35 @@ function prepareInputSnapshot(
       `slicing & edits exceed ${limits.maxTransformsPerFrame} transforms per frame`
     )
   }
-  return { snapshot, sourceSha256, slice, pivot, transforms, bitmapResolution }
+  let cached = reuseSnapshots?.get(input.bytes)
+  if (cached === undefined)
+  {
+    reserveSnapshot?.(input.bytes.byteLength)
+    const snapshot = Buffer.from(input.bytes)
+    cached = { snapshot, sourceSha256: sha256Hex(snapshot) }
+    if (reuseSnapshots !== undefined)
+    {
+      reuseSnapshots.set(input.bytes, cached)
+    }
+  }
+  if (
+    input.expectedSourceSha256 !== undefined &&
+    cached.sourceSha256 !== input.expectedSourceSha256
+  )
+  {
+    throw new AssetPipelineErrorV2(
+      ASSET_PIPELINE_CODES_V2.sourceChanged,
+      'PNG source bytes differ from the expected SHA-256'
+    )
+  }
+  return {
+    snapshot: cached.snapshot,
+    sourceSha256: cached.sourceSha256,
+    slice,
+    pivot,
+    transforms,
+    bitmapResolution,
+  }
 }
 
 export async function openPngFrameCache(
@@ -1022,6 +1166,9 @@ export async function openPngFrameCache(
   const cacheDir = options.cacheDir
   const identity = await getPngPipelineIdentity()
   const pool = new PngWorkerPool(workers)
+  // allow one extra batch to decode while the previous batch writes to disk
+  const diskMissSlots = new PngCacheSlots(workers * 2)
+  const writeSlots = new PngCacheSlots(workers)
   const inFlight = new Map<string, Promise<PreparedPngBatchFrameV1>>()
   let closed = false
 
@@ -1033,7 +1180,8 @@ export async function openPngFrameCache(
 
   const prepareMiss = async (
     key: string,
-    prepared: ReturnType<typeof prepareInputSnapshot>
+    prepared: PreparedInputSnapshot,
+    effectiveLimits: Readonly<AssetPipelineLimitsV2>
   ): Promise<PreparedPngBatchFrameV1> =>
   {
     const workerFrame = await pool.prepare(
@@ -1046,7 +1194,7 @@ export async function openPngFrameCache(
           ? prepared.transforms
           : undefined,
       },
-      limits
+      effectiveLimits
     )
     const result = buildPreparedFrame(
       workerFrame,
@@ -1055,15 +1203,80 @@ export async function openPngFrameCache(
     )
     if (cacheDir !== undefined)
     {
-      await atomicWrite(
-        entryPath(key),
-        serializeCacheEntry(key, identity.identitySha256, result)
+      await writeSlots.run(() =>
+        atomicWrite(
+          entryPath(key),
+          serializeCacheEntry(key, identity.identitySha256, result)
+        )
       )
     }
     return result
   }
 
-  return {
+  const getPrepared = async (
+    prepared: PreparedInputSnapshot,
+    callerLimits?: Readonly<AssetPipelineLimitsV2>,
+    expectedKey?: string
+  ): Promise<PreparedPngBatchFrameV1> =>
+  {
+    if (closed)
+    {
+      return invalid('PNG frame cache is closed')
+    }
+    const effectiveLimits = stricterLimits(limits, callerLimits)
+    const key = keyFor({
+      sourceSha256: prepared.sourceSha256,
+      slice: prepared.slice,
+      pivot: prepared.pivot,
+      transforms: prepared.transforms,
+      bitmapResolution: prepared.bitmapResolution,
+    })
+    if (expectedKey !== undefined && expectedKey !== key)
+    {
+      return invalid('provided PNG frame cache key does not match input')
+    }
+    if (cacheDir !== undefined)
+    {
+      const stored = await readFile(entryPath(key)).catch(() => null)
+      if (closed) return invalid('PNG frame cache is closed')
+      if (stored !== null)
+      {
+        const verified = verifyCachedEntry(stored, {
+          key,
+          pipelineSha256: identity.identitySha256,
+          sourceSha256: prepared.sourceSha256,
+          bitmapResolution: prepared.bitmapResolution,
+        })
+        if (verified !== null)
+        {
+          assertHitWithinLimits(verified, effectiveLimits)
+          return verified
+        }
+      }
+    }
+    const flightKey = inFlightKey(key, effectiveLimits)
+    const active = inFlight.get(flightKey)
+    if (active !== undefined)
+    {
+      const frame = await active
+      assertHitWithinLimits(frame, effectiveLimits)
+      return Object.freeze({ ...frame, cacheHit: true })
+    }
+    const prepare = () => prepareMiss(key, prepared, effectiveLimits)
+    const pending =
+      cacheDir === undefined ? prepare() : diskMissSlots.run(prepare)
+    inFlight.set(flightKey, pending)
+    try
+    {
+      return await pending
+    }
+    finally
+    {
+      if (inFlight.get(flightKey) === pending) inFlight.delete(flightKey)
+    }
+  }
+
+  const handle: PngFrameCacheV1 = {
     identity,
     key: keyFor,
     async get(
@@ -1076,61 +1289,22 @@ export async function openPngFrameCache(
         return invalid('PNG frame cache is closed')
       }
       const prepared = prepareInputSnapshot(input, limits)
-      const key = keyFor({
-        sourceSha256: prepared.sourceSha256,
-        slice: prepared.slice,
-        pivot: prepared.pivot,
-        transforms: prepared.transforms,
-        bitmapResolution: prepared.bitmapResolution,
-      })
-      if (expectedKey !== undefined && expectedKey !== key)
-      {
-        return invalid('provided PNG frame cache key does not match input')
-      }
-      if (cacheDir !== undefined)
-      {
-        const stored = await readFile(entryPath(key)).catch(() => null)
-        if (stored !== null)
-        {
-          const verified = verifyCachedEntry(stored, {
-            key,
-            pipelineSha256: identity.identitySha256,
-            sourceSha256: prepared.sourceSha256,
-            bitmapResolution: prepared.bitmapResolution,
-          })
-          if (verified !== null)
-          {
-            assertHitWithinLimits(verified, limits)
-            return verified
-          }
-        }
-      }
-      const active = inFlight.get(key)
-      if (active !== undefined)
-      {
-        const frame = await active
-        assertHitWithinLimits(frame, limits)
-        return Object.freeze({ ...frame, cacheHit: true })
-      }
-      const pending = prepareMiss(key, prepared)
-      inFlight.set(key, pending)
-      try
-      {
-        return await pending
-      }
-      finally
-      {
-        if (inFlight.get(key) === pending) inFlight.delete(key)
-      }
+      return getPrepared(prepared, undefined, expectedKey)
     },
     async close(): Promise<void>
     {
       closed = true
-      inFlight.clear()
-      await pool.close()
+      diskMissSlots.close()
+      writeSlots.close()
+      await Promise.all([pool.close(), Promise.allSettled(inFlight.values())])
     },
   }
+  internalCaches.set(handle, { workers, limits, getPrepared })
+  return handle
 }
+
+type SettledBatchEntry =
+  { ok: true; frame: PreparedPngBatchFrameV1 } | { ok: false; error: unknown }
 
 export async function preparePngBatch(
   inputs: readonly PngBatchFrameInputV1[],
@@ -1141,7 +1315,7 @@ export async function preparePngBatch(
   {
     return invalid('PNG batch inputs must be an array')
   }
-  const limits = new AssetPreprocessingBudgetV2(options.limits).limits
+  const requestedLimits = new AssetPreprocessingBudgetV2(options.limits).limits
   if (inputs.length > MAX_FRAMES)
   {
     throw new AssetPipelineErrorV2(
@@ -1149,63 +1323,239 @@ export async function preparePngBatch(
       `one preprocessing job supports at most ${MAX_FRAMES} prepared frames`
     )
   }
-  // snapshot caller-owned bytes before any await so mutation cannot race work
-  const snapshots = inputs.map((input) =>
-    input && typeof input === 'object' && input.bytes instanceof Uint8Array
-      ? { ...input, bytes: Buffer.from(input.bytes) }
-      : input
+  const requestedWorkers =
+    options.workers === undefined ? undefined : parseWorkers(options.workers)
+  if (
+    options.cache === undefined &&
+    options.cacheDir !== undefined &&
+    (typeof options.cacheDir !== 'string' || options.cacheDir.length === 0)
   )
+  {
+    return invalid('cacheDir must be a non-empty path when provided')
+  }
+  const supplied = options.cache && internalCaches.get(options.cache)
+  const effectiveLimits = supplied
+    ? stricterLimits(supplied.limits, requestedLimits)
+    : requestedLimits
+  // pin mutable inputs before the first await & defer failures until preceding frames are charged
+  const snapshots = new Map<Uint8Array, SourceSnapshotEntry>()
+  const pending: Array<
+    { prepared: PreparedInputSnapshot } | { error: unknown }
+  > = []
+  let sourceBytes = 0
+  const frameCount = inputs.length
+  for (let index = 0; index < frameCount; index++)
+  {
+    try
+    {
+      const prepared = prepareInputSnapshot(
+        inputs[index]!,
+        effectiveLimits,
+        snapshots,
+        (size) =>
+        {
+          sourceBytes += size
+          if (sourceBytes > DEFAULT_SB3_LIMITS.maxTotalAssetBytes)
+            throw new AssetPipelineErrorV2(
+              ASSET_PIPELINE_CODES_V2.budgetExceeded,
+              'PNG batch source snapshots exceed the aggregate asset byte limit'
+            )
+        }
+      )
+      pending.push({ prepared })
+    }
+    catch (error)
+    {
+      pending.push({ error })
+      break
+    }
+  }
+  snapshots.clear()
   const ownedCache = options.cache === undefined
   const cache =
     options.cache ??
     (await openPngFrameCache({
       cacheDir: options.cacheDir,
-      workers: options.workers,
-      limits,
+      workers: requestedWorkers,
+      limits: requestedLimits,
     }))
+  const internalCache = internalCaches.get(cache)
+  const concurrency = requestedWorkers ?? internalCache?.workers ?? 1
+  const maxWindowFrames = Math.max(1, concurrency)
+  const batchBudget = new AssetPreprocessingBudgetV2(effectiveLimits)
+  const frames: PreparedPngBatchFrameV1[] = []
+  const inFlight = new Map<number, Promise<void>>()
+  const settled = new Map<number, SettledBatchEntry>()
+  let totalOutputBytes = 0
+  let pendingResultBytes = 0
+  let pendingPixelVisits = 0
+  let peakDecodedBytes = 0
+  let cacheHits = 0
+  let cacheMisses = 0
+  let nextToStart = 0
+  let nextToCommit = 0
+  let firstFailedIndex: number | null = null
+  let wake: (() => void) | null = null
+
+  const notify = (): void =>
+  {
+    const resume = wake
+    wake = null
+    resume?.()
+  }
+
+  const startNext = (): boolean =>
+  {
+    if (nextToStart >= pending.length) return false
+    if (firstFailedIndex !== null && nextToStart >= firstFailedIndex)
+    {
+      return false
+    }
+    const inWindow = nextToStart - nextToCommit
+    if (inWindow >= maxWindowFrames) return false
+    if (
+      inWindow > 0 &&
+      (totalOutputBytes + pendingResultBytes >
+        DEFAULT_SB3_LIMITS.maxTotalAssetBytes ||
+        batchBudget.usage().pixelVisits + pendingPixelVisits >
+          effectiveLimits.maxPixelVisits)
+    )
+    {
+      return false
+    }
+    const index = nextToStart
+    nextToStart += 1
+    let finished = false
+    const task = (async () =>
+    {
+      try
+      {
+        const item = pending[index]!
+        delete pending[index]
+        if ('error' in item) throw item.error
+        const { prepared } = item
+        const frame =
+          internalCache !== undefined
+            ? await internalCache.getPrepared(prepared, effectiveLimits)
+            : await cache.get({
+                bytes: prepared.snapshot,
+                expectedSourceSha256: prepared.sourceSha256,
+                slice: prepared.slice,
+                pivot: prepared.pivot,
+                transforms: prepared.transforms.length
+                  ? prepared.transforms
+                  : undefined,
+                bitmapResolution: prepared.bitmapResolution,
+              })
+        settled.set(index, { ok: true, frame })
+        if (frame && frame.bytes instanceof Uint8Array)
+        {
+          pendingResultBytes += frame.bytes.byteLength
+        }
+        if (
+          frame &&
+          frame.costs &&
+          Number.isSafeInteger(frame.costs.pixelVisits) &&
+          frame.costs.pixelVisits > 0
+        )
+        {
+          pendingPixelVisits += frame.costs.pixelVisits
+        }
+      }
+      catch (error)
+      {
+        settled.set(index, { ok: false, error })
+        if (firstFailedIndex === null || index < firstFailedIndex)
+        {
+          firstFailedIndex = index
+        }
+      }
+      finally
+      {
+        finished = true
+        inFlight.delete(index)
+        notify()
+      }
+    })()
+    if (!finished) inFlight.set(index, task)
+    return true
+  }
+
   try
   {
-    const pending = snapshots.map((item) =>
+    while (nextToCommit < pending.length)
     {
-      const promise = (async () =>
+      while (startNext())
       {
-        const prepared = prepareInputSnapshot(item, limits)
-        return cache.get({
-          bytes: prepared.snapshot,
-          expectedSourceSha256: prepared.sourceSha256,
-          slice: prepared.slice,
-          pivot: prepared.pivot,
-          transforms: prepared.transforms.length
-            ? prepared.transforms
-            : undefined,
-          bitmapResolution: prepared.bitmapResolution,
+        // fill bounded window up to concurrency & pending-byte limits
+      }
+      while (settled.has(nextToCommit))
+      {
+        const entry = settled.get(nextToCommit)!
+        settled.delete(nextToCommit)
+        if (!entry.ok)
+        {
+          throw entry.error
+        }
+        if (entry.frame && entry.frame.bytes instanceof Uint8Array)
+        {
+          pendingResultBytes -= entry.frame.bytes.byteLength
+        }
+        if (
+          entry.frame &&
+          entry.frame.costs &&
+          Number.isSafeInteger(entry.frame.costs.pixelVisits) &&
+          entry.frame.costs.pixelVisits > 0
+        )
+        {
+          pendingPixelVisits -= entry.frame.costs.pixelVisits
+        }
+        const charged = chargeFrameIntoBudget(
+          entry.frame,
+          batchBudget,
+          totalOutputBytes
+        )
+        totalOutputBytes = charged.outputBytes
+        peakDecodedBytes = Math.max(peakDecodedBytes, charged.peakDecodedBytes)
+        frames.push(entry.frame)
+        if (entry.frame.cacheHit) cacheHits += 1
+        else cacheMisses += 1
+        nextToCommit += 1
+        while (startNext())
+        {
+          // refill window as earlier frames commit in input order
+        }
+      }
+      if (nextToCommit < pending.length && !settled.has(nextToCommit))
+      {
+        await new Promise<void>((resolveWait) =>
+        {
+          wake = resolveWait
         })
-      })()
-      promise.catch(() =>
-      {})
-      return promise
-    })
-    const frames: PreparedPngBatchFrameV1[] = []
-    let cacheHits = 0
-    let cacheMisses = 0
-    for (const item of pending)
-    {
-      const frame = await item
-      frames.push(frame)
-      if (frame.cacheHit) cacheHits += 1
-      else cacheMisses += 1
+      }
     }
-    const usage = chargePngBatchBudget(frames, limits)
     return Object.freeze({
       identity: cache.identity,
       frames: Object.freeze(frames),
-      usage,
+      usage: Object.freeze({
+        preparedFrames: frames.length,
+        pixelVisits: batchBudget.usage().pixelVisits,
+        outputBytes: totalOutputBytes,
+        peakDecodedBytes,
+      }),
       cacheHits,
       cacheMisses,
     })
   }
   finally
   {
-    if (ownedCache) await cache.close()
+    if (ownedCache)
+    {
+      await cache.close()
+    }
+    if (inFlight.size > 0)
+    {
+      await Promise.allSettled([...inFlight.values()])
+    }
   }
 }

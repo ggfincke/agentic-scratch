@@ -3,7 +3,16 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -20,6 +29,7 @@ export type FlacEncodeErrorCodeV1 =
   | 'FLAC_STREAMINFO_MISMATCH'
   | 'FLAC_DECODE_MISMATCH'
   | 'FLAC_PIN_MISMATCH'
+  | 'FLAC_OUTPUT_EXISTS'
 
 export class FlacEncodeErrorV1 extends Error
 {
@@ -138,6 +148,7 @@ export function getFlacEncoderVersionV1(executable = 'flac'): string
 }
 
 function validateEncodeOptions(options: FlacEncodeOptionsV1): {
+  outputPath: string | undefined
   executable: string
   flags: readonly string[]
   maxDecodeBufferBytes: number
@@ -145,6 +156,30 @@ function validateEncodeOptions(options: FlacEncodeOptionsV1): {
   label: string
 }
 {
+  if (
+    options.outputPath !== undefined &&
+    (typeof options.outputPath !== 'string' ||
+      options.outputPath.length === 0 ||
+      options.outputPath.includes('\0'))
+  )
+  {
+    throw new FlacEncodeErrorV1(
+      'FLAC_INPUT_INVALID',
+      'FLAC outputPath must be a non-empty path without NUL bytes'
+    )
+  }
+  if (
+    options.workWavPath !== undefined &&
+    (typeof options.workWavPath !== 'string' ||
+      options.workWavPath.length === 0 ||
+      options.workWavPath.includes('\0'))
+  )
+  {
+    throw new FlacEncodeErrorV1(
+      'FLAC_INPUT_INVALID',
+      'FLAC workWavPath must be a non-empty path without NUL bytes'
+    )
+  }
   const executable = options.executable ?? 'flac'
   if (typeof executable !== 'string' || executable.length === 0)
   {
@@ -186,11 +221,156 @@ function validateEncodeOptions(options: FlacEncodeOptionsV1): {
   }
   const label = options.label ?? options.outputPath ?? 'wav input'
   return {
+    outputPath: options.outputPath,
     executable,
     flags: Object.freeze([...flags]),
     maxDecodeBufferBytes,
     expectedSha256: options.expectedSha256,
     label,
+  }
+}
+
+async function readExistingRegularFileIfSameSize(
+  path: string,
+  expectedLength: number
+): Promise<Buffer | null>
+{
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NONBLOCK ?? 0) |
+    (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
+  let handle
+  try
+  {
+    handle = await open(path, openFlags)
+  }
+  catch
+  {
+    return null
+  }
+  try
+  {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size !== expectedLength) return null
+    const bytes = Buffer.allocUnsafe(expectedLength)
+    let offset = 0
+    while (offset < expectedLength)
+    {
+      const { bytesRead } = await handle.read(
+        bytes,
+        offset,
+        expectedLength - offset,
+        offset
+      )
+      if (bytesRead === 0) return null
+      offset += bytesRead
+    }
+    const extra = Buffer.allocUnsafe(1)
+    const tail = await handle.read(extra, 0, 1, offset)
+    if (tail.bytesRead !== 0) return null
+    return bytes
+  }
+  finally
+  {
+    await handle.close()
+  }
+}
+
+async function reuseIdenticalOrRefuse(
+  outputPath: string,
+  flac: Buffer,
+  label: string,
+  cause: unknown
+): Promise<void>
+{
+  const existing = await readExistingRegularFileIfSameSize(
+    outputPath,
+    flac.byteLength
+  )
+  if (existing !== null && existing.equals(flac)) return
+  throw new FlacEncodeErrorV1(
+    'FLAC_OUTPUT_EXISTS',
+    `refusing to overwrite existing FLAC output path for ${label}`,
+    { cause }
+  )
+}
+
+async function publishVerifiedFlac(
+  outputPath: string,
+  flac: Buffer,
+  label: string
+): Promise<void>
+{
+  const parentDir = dirname(outputPath)
+  await mkdir(parentDir, { recursive: true })
+  const stagePath = join(
+    parentDir,
+    `.sb3-flac-publish.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
+  )
+  let stageCreated = false
+  try
+  {
+    const stageHandle = await open(stagePath, 'wx')
+    stageCreated = true
+    try
+    {
+      await stageHandle.writeFile(flac)
+    }
+    finally
+    {
+      await stageHandle.close()
+    }
+    try
+    {
+      await link(stagePath, outputPath)
+      return
+    }
+    catch (cause)
+    {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'EEXIST' || code === 'EISDIR')
+      {
+        await reuseIdenticalOrRefuse(outputPath, flac, label, cause)
+        return
+      }
+      if (
+        code !== 'EPERM' &&
+        code !== 'EOPNOTSUPP' &&
+        code !== 'ENOSYS' &&
+        code !== 'EXDEV'
+      )
+      {
+        throw cause
+      }
+    }
+  }
+  finally
+  {
+    if (stageCreated) await rm(stagePath, { force: true })
+  }
+  // fallback when filesystem disallows hard links: create exclusively without deleting caller paths
+  let outHandle
+  try
+  {
+    outHandle = await open(outputPath, 'wx')
+  }
+  catch (cause)
+  {
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'EEXIST' || code === 'EISDIR')
+    {
+      await reuseIdenticalOrRefuse(outputPath, flac, label, cause)
+      return
+    }
+    throw cause
+  }
+  try
+  {
+    await outHandle.writeFile(flac)
+  }
+  finally
+  {
+    await outHandle.close()
   }
 }
 
@@ -201,7 +381,15 @@ export async function encodeVerifiedFlacV1(
 ): Promise<Readonly<VerifiedFlacV1>>
 {
   const resolved = validateEncodeOptions(options)
-  const parsed = readPcm16Wav(wav)
+  if (!(wav instanceof Uint8Array))
+  {
+    throw new FlacEncodeErrorV1(
+      'FLAC_INPUT_INVALID',
+      `FLAC encoding requires a 16-bit PCM WAV, not ${resolved.label}`
+    )
+  }
+  const wavCopy = Buffer.from(wav)
+  const parsed = readPcm16Wav(wavCopy)
   if (parsed === null)
   {
     throw new FlacEncodeErrorV1(
@@ -209,35 +397,19 @@ export async function encodeVerifiedFlacV1(
       `FLAC encoding requires a 16-bit PCM WAV, not ${resolved.label}`
     )
   }
-  const sourceSha256 = sha256Hex(wav)
-  const keepOutput = options.outputPath !== undefined
-  let scratchDir: string | undefined
-  let wavPath: string
-  let flacPath: string
-  if (keepOutput)
-  {
-    flacPath = options.outputPath!
-    wavPath =
-      options.workWavPath ??
-      `${flacPath}.${process.pid}.${randomBytes(4).toString('hex')}.wav`
-    await mkdir(dirname(flacPath), { recursive: true })
-    await mkdir(dirname(wavPath), { recursive: true })
-  }
-  else
-  {
-    scratchDir = await mkdtemp(join(tmpdir(), 'sb3-flac-'))
-    wavPath = join(scratchDir, 'input.wav')
-    flacPath = join(scratchDir, 'output.flac')
-  }
-  let verified = false
+  const sourceSha256 = sha256Hex(wavCopy)
+  // always encode & verify inside private scratch so caller paths stay untouched on every failure
+  const scratchDir = await mkdtemp(join(tmpdir(), 'sb3-flac-'))
+  const wavPath = join(scratchDir, 'input.wav')
+  const flacPath = join(scratchDir, 'output.flac')
   try
   {
-    await writeFile(wavPath, wav)
+    await writeFile(wavPath, wavCopy, { flag: 'wx', mode: 0o600 })
     try
     {
       execFileSync(
         resolved.executable,
-        [...resolved.flags, '--silent', '--force', '-o', flacPath, wavPath],
+        [...resolved.flags, '--silent', '-o', flacPath, wavPath],
         { stdio: ['ignore', 'ignore', 'pipe'] }
       )
     }
@@ -248,10 +420,6 @@ export async function encodeVerifiedFlacV1(
         `FLAC encoding failed for ${resolved.label}`,
         { cause }
       )
-    }
-    finally
-    {
-      await rm(wavPath, { force: true })
     }
     const flac = await readFile(flacPath)
     const streaminfo = parseFlacStreaminfoV1(flac)
@@ -313,7 +481,10 @@ export async function encodeVerifiedFlacV1(
         `FLAC SHA-256 ${outputSha256} does not match expected ${resolved.expectedSha256} for ${resolved.label}`
       )
     }
-    verified = true
+    if (resolved.outputPath !== undefined)
+    {
+      await publishVerifiedFlac(resolved.outputPath, flac, resolved.label)
+    }
     return Object.freeze({
       bytes: flac,
       sourceSha256,
@@ -324,13 +495,6 @@ export async function encodeVerifiedFlacV1(
   }
   finally
   {
-    if (scratchDir !== undefined)
-    {
-      await rm(scratchDir, { recursive: true, force: true })
-    }
-    else if (!verified)
-    {
-      await rm(flacPath, { force: true })
-    }
+    await rm(scratchDir, { recursive: true, force: true })
   }
 }
