@@ -27,7 +27,11 @@ import {
   type EditStructuralObjectiveObservationV1,
 } from '@scratch-agent/eval'
 import { ProjectIR } from '@scratch-agent/ir'
-import { retainedEditSemanticAuthorityV1, editSemanticAuthorityBindingV1, editCapabilityAuthorityMatchesV1 } from '../authority/semantic-authority.js'
+import {
+  retainedEditSemanticAuthorityV1,
+  editSemanticAuthorityBindingV1,
+  editCapabilityAuthorityMatchesV1,
+} from '../authority/semantic-authority.js'
 import {
   semanticHashV1,
   type EditExportRequestV1,
@@ -37,6 +41,7 @@ import {
   type SemanticLineageSnapshot,
   type SemanticAuthoringAuthorityIdV2,
 } from '@scratch-agent/ir/edit'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
 import {
@@ -89,9 +94,7 @@ import {
   exactRevisionFromHeadV1,
   sameHeadV1,
 } from '../support/canonical.js'
-import {
-  containsRetainedHandleReferenceV1 as containsHandleReference,
-} from '../support/internal-values.js'
+import { containsRetainedHandleReferenceV1 as containsHandleReference } from '../support/internal-values.js'
 import {
   editRestoreOccurrenceIdV1,
   singleOperationProjectDeltaAttributionV1,
@@ -149,6 +152,8 @@ interface VerifyEditSessionReplayOptionsV1
   sessionKey: string
   boundChangeContract: BoundChangeContractV1
   transactionExecutor: EditTransactionExecutorV1
+  // the host profile the session ran under, from host config & never the manifest
+  resourceProfile?: ResourceProfileNameV1
 }
 
 interface HeadPointerV1
@@ -787,6 +792,7 @@ async function verifyPrepreparedEvaluationQuotaOutcomesV1(input: {
   readonly evaluationKeys: ReadonlySet<string>
   readonly preparations: readonly ReplayedEvaluationPreparationAuthorityV1[]
   readonly failures: string[]
+  readonly resourceProfile: ResourceProfileNameV1 | undefined
 }): Promise<boolean>
 {
   let recoveryRequired = false
@@ -845,6 +851,7 @@ async function verifyPrepreparedEvaluationQuotaOutcomesV1(input: {
       scenarios,
       artifactSides: ['baseline', 'candidate'],
       limitOverrides: { ...plan.resourceLimitOverrides },
+      resourceProfile: input.resourceProfile,
     })
     if (matrix.status !== 'reserved') continue
     const evaluationSequence = input.preparations.filter(
@@ -1850,6 +1857,7 @@ async function verifyRetainedEvaluationLifecycleV1(input: {
   referencedEvaluationPayloads: Set<string>
   sequence: number
   failures: string[]
+  resourceProfile: ResourceProfileNameV1 | undefined
 }): Promise<number>
 {
   const startAuthority = evaluationStartAuthoritiesV1(
@@ -1942,6 +1950,7 @@ async function verifyRetainedEvaluationLifecycleV1(input: {
         }),
         artifactSides: ['baseline', 'candidate'],
         limitOverrides: { ...plan.resourceLimitOverrides },
+        resourceProfile: input.resourceProfile,
       })
       if (
         reservation.status === 'refused' ||
@@ -2078,6 +2087,7 @@ async function verifyRetainedEvaluationLifecycleV1(input: {
             traceProjections: evidenceAuthority.traceProjections,
             mediaByCell: evidenceAuthority.mediaByCell,
             externalRequests: deterministic.externalRequests,
+            resourceProfile: input.resourceProfile,
           })
           const mismatches = (
             [
@@ -2474,7 +2484,8 @@ async function verifyEvaluations(
   contract: BoundChangeContractV1,
   events: readonly EditKernelSemanticEventV1[],
   attempts: VerifiedAttemptsV1,
-  failures: string[]
+  failures: string[],
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): Promise<VerifiedEvaluationsV1>
 {
   const evaluationEntries = await store.listImmutable(
@@ -2782,6 +2793,7 @@ async function verifyEvaluations(
         referencedEvaluationPayloads,
         sequence,
         failures,
+        resourceProfile,
       })
     }
     catch (error)
@@ -3110,6 +3122,7 @@ async function verifyEvaluations(
         }),
         artifactSides: ['baseline', 'candidate'],
         limitOverrides: { ...plan.resourceLimitOverrides },
+        resourceProfile,
       })
       if (
         matrix.status === 'refused' ||
@@ -3240,6 +3253,7 @@ async function verifyEvaluations(
       evaluationKeys,
       preparations: preparationAuthorities,
       failures,
+      resourceProfile,
     })
   )
     recoveryRequired = true
@@ -3299,10 +3313,13 @@ async function verifyEvaluations(
 // the retained candidate bytes back through the full admission path
 async function replayReopenEvidenceV1(
   stage: EditExportReopenEvidenceV1['stage'],
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): Promise<EditExportReopenEvidenceV1 | null>
 {
-  const preflight = await inspectSemanticEditArtifact(bytes)
+  const preflight = await inspectSemanticEditArtifact(bytes, {
+    resourceProfile,
+  })
   if (
     !preflight.ok ||
     !preflight.admission ||
@@ -3686,7 +3703,8 @@ async function verifyExports(
   events: readonly EditKernelSemanticEventV1[],
   attempts: VerifiedAttemptsV1,
   reports: readonly EditKernelReportV1[],
-  failures: string[]
+  failures: string[],
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): Promise<VerifiedExportsV1>
 {
   const directories = groupByDirectoryV1(
@@ -4427,11 +4445,13 @@ async function verifyExports(
       }
       const preparedReopen = await replayReopenEvidenceV1(
         'preparedTemp',
-        candidateBytes
+        candidateBytes,
+        resourceProfile
       )
       const committedReopen = await replayReopenEvidenceV1(
         'committedFinal',
-        candidateBytes
+        candidateBytes,
+        resourceProfile
       )
       if (!preparedReopen || !committedReopen)
         failures.push(
@@ -5152,7 +5172,9 @@ export async function verifyEditSessionReplayV1(
   )
   if (sha256Hex(sourceBytes) !== manifest.sourceArtifactSha256)
     failures.push('retained source bytes do not match the session identity')
-  const preflight = await inspectSemanticEditArtifact(sourceBytes)
+  const preflight = await inspectSemanticEditArtifact(sourceBytes, {
+    resourceProfile: options.resourceProfile,
+  })
   if (
     !preflight.ok ||
     !preflight.project ||
@@ -5259,7 +5281,9 @@ export async function verifyEditSessionReplayV1(
     failures.push('retained capability profile authority has the wrong hash')
 
   if (!editCapabilityAuthorityMatchesV1(profile, manifest))
-    failures.push('retained capability profile differs from its semantic authority')
+    failures.push(
+      'retained capability profile differs from its semantic authority'
+    )
 
   const resolveAdmittedAsset = await retainedAssetResolver(
     options.artifactStore,
@@ -5290,7 +5314,9 @@ export async function verifyEditSessionReplayV1(
     )
     if (sha256Hex(candidate) !== record.head.candidateSha256)
       failures.push(`revision ${index} candidate bytes have the wrong hash`)
-    const candidatePreflight = await inspectSemanticEditArtifact(candidate)
+    const candidatePreflight = await inspectSemanticEditArtifact(candidate, {
+      resourceProfile: options.resourceProfile,
+    })
     if (!candidatePreflight.ok || !candidatePreflight.semanticSourceIdentity)
       failures.push(`revision ${index} candidate no longer passes preflight`)
     else if (
@@ -5390,7 +5416,9 @@ export async function verifyEditSessionReplayV1(
             revisions.slice(0, index)
           )
           const reconstructed = await options.transactionExecutor.execute({
-            ...editSemanticAuthorityBindingV1(semanticAuthority.semanticAuthorityId),
+            ...editSemanticAuthorityBindingV1(
+              semanticAuthority.semanticAuthorityId
+            ),
             sessionId: manifest.sessionId,
             sourceBytes,
             currentBytes: await options.artifactStore.readImmutable(
@@ -5407,6 +5435,7 @@ export async function verifyEditSessionReplayV1(
             resourceLimits: manifest.transactionResourceLimits,
             canonicalTransaction,
             resolveAdmittedAsset,
+            resourceProfile: options.resourceProfile,
           })
           const rebuilt = buildAppliedRevisionV1(
             {
@@ -5672,7 +5701,8 @@ export async function verifyEditSessionReplayV1(
     retainedBound,
     events,
     attempts,
-    failures
+    failures,
+    options.resourceProfile
   )
   const certificates = evaluations.certificates
   const reportVerification = await verifyReports(
@@ -5693,7 +5723,8 @@ export async function verifyEditSessionReplayV1(
     events,
     attempts,
     reportVerification.reports,
-    failures
+    failures,
+    options.resourceProfile
   )
   // a published session closes w/ a session-closed event; one interrupted inside
   // the publication window has no such event but does retain a

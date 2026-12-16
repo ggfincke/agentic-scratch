@@ -1,8 +1,15 @@
 // packages/edit/src/transaction/production-transaction.ts
 // production semantic transaction foundation w/ target-family dispatch
 
-import { retainedEditSemanticAuthorityV1, type EditSemanticAuthorityIdV1 } from '../authority/semantic-authority.js'
-import { deriveStandardExtensionMetadataV2, standardExtensionMetadataSequenceMatchesV2, type DerivedStandardExtensionMetadataV2 } from '../authority/extension-metadata.js'
+import {
+  retainedEditSemanticAuthorityV1,
+  type EditSemanticAuthorityIdV1,
+} from '../authority/semantic-authority.js'
+import {
+  deriveStandardExtensionMetadataV2,
+  standardExtensionMetadataSequenceMatchesV2,
+  type DerivedStandardExtensionMetadataV2,
+} from '../authority/extension-metadata.js'
 
 import {
   inspectSemanticEditArtifact,
@@ -99,7 +106,10 @@ import { isBlockEntry, packSb3 } from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
-import { editCanonicalSha256V1, exactRevisionFromHeadV1 } from '../support/canonical.js'
+import {
+  editCanonicalSha256V1,
+  exactRevisionFromHeadV1,
+} from '../support/canonical.js'
 import {
   targetProductionOperationDispatchersV1,
   productionCommentPlanningCompletionV1,
@@ -997,7 +1007,10 @@ function projectOperationResultSummariesV1(
   return summaries
 }
 
-function parsedBatch(value: unknown, authorityId: EditSemanticAuthorityIdV1): SemanticEditBatchV1
+function parsedBatch(
+  value: unknown,
+  authorityId: EditSemanticAuthorityIdV1
+): SemanticEditBatchV1
 {
   if (
     value !== null &&
@@ -1330,7 +1343,9 @@ function clonePlanningPrefix(
   return {
     ...copied,
     sourceLineage,
-    beforeActiveLineage: validateSemanticLineageSnapshot(copied.beforeActiveLineage),
+    beforeActiveLineage: validateSemanticLineageSnapshot(
+      copied.beforeActiveLineage
+    ),
     activeLineage: validateSemanticLineageSnapshot(copied.activeLineage),
     lineageHistory: validateSemanticLineageSnapshot(copied.lineageHistory),
     candidate: cloned.project,
@@ -1366,7 +1381,9 @@ function planningPrefixInputSha256(input: EditTransactionInputV1): string
   })
 }
 
-function isPlanningGraphOperation(kind: SemanticEditOperationV1['kind']): boolean
+function isPlanningGraphOperation(
+  kind: SemanticEditOperationV1['kind']
+): boolean
 {
   return (
     kind.startsWith('script.') ||
@@ -1993,11 +2010,15 @@ export class TargetProductionOperationDispatcherV1 implements ProductionOperatio
       ...targetOperation,
       target: exactTargetRef(selected),
     } as SemanticEditOperationV1
-    const targetOperationResult = applyTargetOperationV1(context.candidate, {
-      operation: canonicalOperation as TargetOperationV1,
-      targetIndex: candidateTargetIndexForLineage(context, selectedLineageId),
-      activeLineage: context.activeLineage,
-    }, retainedEditSemanticAuthorityV1(context.input).semanticAuthorityId)
+    const targetOperationResult = applyTargetOperationV1(
+      context.candidate,
+      {
+        operation: canonicalOperation as TargetOperationV1,
+        targetIndex: candidateTargetIndexForLineage(context, selectedLineageId),
+        activeLineage: context.activeLineage,
+      },
+      retainedEditSemanticAuthorityV1(context.input).semanticAuthorityId
+    )
     const result = Object.freeze({
       opId: targetOperation.opId,
       operationKind: targetOperation.kind,
@@ -4635,9 +4656,10 @@ function preservationRefusalContextV1(
   const occurrenceIds = new Set(
     violation.code === 'existing-script-layout-changed'
       ? block.changes
-          .filter((change) =>
-            change.path === `${violation.path}/x` ||
-            change.path === `${violation.path}/y`
+          .filter(
+            (change) =>
+              change.path === `${violation.path}/x` ||
+              change.path === `${violation.path}/y`
           )
           .flatMap((change) => change.operationIds)
       : block.operationIds
@@ -4825,7 +4847,9 @@ function preservationResult(
         const operation = operationByOccurrence.get(operationId)
         return (
           operation?.operation.kind === 'procedure.remove' &&
-          operation.authorizationEvidence?.groupDGraph?.publicRemovalPaths.includes(path) === true &&
+          operation.authorizationEvidence?.groupDGraph?.publicRemovalPaths.includes(
+            path
+          ) === true &&
           observationHasStructuralPath(
             {
               observationKind: 'leaf',
@@ -4911,8 +4935,11 @@ function preservationResult(
       procedureRemovalOwnsExactMissingScript(violation.path)
     )
       return true
-    if (violation.code === 'extensions-changed' &&
-        violation.path === '/extensions' && allowsDerivedExtensions)
+    if (
+      violation.code === 'extensions-changed' &&
+      violation.path === '/extensions' &&
+      allowsDerivedExtensions
+    )
       return true
     if (violation.code === 'comments-changed' && allowsScriptBlockComments)
       return true
@@ -5413,19 +5440,19 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
   readonly #planningPrefixReuseEnabled: boolean
   #planningPrefixCache: CachedProductionPlanningPrefixV1 | undefined
 
-  constructor(
-    dispatchers?: readonly ProductionOperationDispatcherV1[]
-  )
+  constructor(dispatchers?: readonly ProductionOperationDispatcherV1[])
   {
     this.#planningPrefixReuseEnabled = dispatchers === undefined
     this.#dispatchers = dispatcherMap(
-      dispatchers === undefined ? [
-        new TargetProductionOperationDispatcherV1(),
-        ...targetProductionOperationDispatchersV1(),
-        ...scriptBlockProductionOperationDispatchersV1(),
-        ...procedureProductionOperationDispatchersV1(),
-        ...mediaTargetProductionOperationDispatchersV1(),
-      ] : dispatchers
+      dispatchers === undefined
+        ? [
+            new TargetProductionOperationDispatcherV1(),
+            ...targetProductionOperationDispatchersV1(),
+            ...scriptBlockProductionOperationDispatchersV1(),
+            ...procedureProductionOperationDispatchersV1(),
+            ...mediaTargetProductionOperationDispatchersV1(),
+          ]
+        : dispatchers
     )
   }
 
@@ -5440,32 +5467,34 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
     seed?: AppliedProductionPrefixV1
   ): AppliedProductionPrefixV1
   {
-    const sourceLineage = seed?.sourceLineage ?? buildSourceLineageV1(
-      source,
-      input.semanticSourceSha256
-    ).active
+    const sourceLineage =
+      seed?.sourceLineage ??
+      buildSourceLineageV1(source, input.semanticSourceSha256).active
     const resolveOwnerLineageId = existingBindingOwnerLineageResolverV1(
       source,
       contract,
       sourceLineage
     )
     let activeLineage = seed?.activeLineage ?? beforeActiveLineage
-    let lineageHistory = seed?.lineageHistory ?? validateSemanticLineageSnapshot(
-      input.currentRevision.lineageHistory as SemanticLineageSnapshot
-    )
-    let futureBindingLedger = seed?.futureBindingLedger ?? productionFutureBindingLedgerV1(
-      input,
-      contract,
-      resolveOwnerLineageId
-    )
-    const beforeFutureBindingLedger = seed?.beforeFutureBindingLedger ?? futureBindingLedger
+    let lineageHistory =
+      seed?.lineageHistory ??
+      validateSemanticLineageSnapshot(
+        input.currentRevision.lineageHistory as SemanticLineageSnapshot
+      )
+    let futureBindingLedger =
+      seed?.futureBindingLedger ??
+      productionFutureBindingLedgerV1(input, contract, resolveOwnerLineageId)
+    const beforeFutureBindingLedger =
+      seed?.beforeFutureBindingLedger ?? futureBindingLedger
     const addedFutureBindingRealizations = [
       ...(seed?.addedFutureBindingRealizations ?? []),
     ]
     const cloned = seed
       ? { project: seed.candidate, allocator: seed.allocator }
       : cloneCandidate(current, input.currentRevision.allocatorState)
-    const operationResultsById = new Map<string, unknown>(seed?.operationResultsById)
+    const operationResultsById = new Map<string, unknown>(
+      seed?.operationResultsById
+    )
     const applied: AppliedProductionOperationV1[] = [...(seed?.applied ?? [])]
     let nonAuthorableProcedureSurfaceSha256 =
       nonAuthorableProcedureSurfaceSha256V1(cloned.project)
@@ -5494,10 +5523,12 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
             futureBindingLedger,
             [preBatchReferenceIndexKey]: preBatchReferenceIndex,
           }
-          const standardGraphOperation = (
-            operation.kind.startsWith('script.') || operation.kind.startsWith('block.') ||
-            operation.kind.startsWith('procedure.')
-          ) && retainedEditSemanticAuthorityV1(input).semanticAuthorityId === 'standard-v2'
+          const standardGraphOperation =
+            (operation.kind.startsWith('script.') ||
+              operation.kind.startsWith('block.') ||
+              operation.kind.startsWith('procedure.')) &&
+            retainedEditSemanticAuthorityV1(input).semanticAuthorityId ===
+              'standard-v2'
           const priorGraph = standardGraphOperation
             ? ProjectIR.fromProjectJsonWithUidSnapshot(
                 structuredClone(cloned.project.toProjectJson()),
@@ -5506,14 +5537,14 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
               )
             : undefined
           const dispatched = dispatcher.execute(context, operation)
-          if (priorGraph) assertStandardProcedureGraphOwnershipV2(cloned.project, priorGraph)
+          if (priorGraph)
+            assertStandardProcedureGraphOwnershipV2(cloned.project, priorGraph)
           const derivedExtensions = standardGraphOperation
             ? deriveStandardExtensionMetadataV2(cloned.project)
             : undefined
           if (!derivedExtensions) return dispatched
-          const paths = (values: readonly string[]) => Object.freeze(
-            [...new Set([...values, '/extensions'])].sort()
-          )
+          const paths = (values: readonly string[]) =>
+            Object.freeze([...new Set([...values, '/extensions'])].sort())
           return {
             ...dispatched,
             attribution: {
@@ -5523,7 +5554,9 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
             },
             structuralAuthorization: {
               exactPaths: paths(dispatched.structuralAuthorization.exactPaths),
-              pathPrefixes: paths(dispatched.structuralAuthorization.pathPrefixes),
+              pathPrefixes: paths(
+                dispatched.structuralAuthorization.pathPrefixes
+              ),
             },
             authorizationEvidence: {
               ...dispatched.authorizationEvidence,
@@ -5625,24 +5658,33 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
       !operations.every((operation) => isPlanningGraphOperation(operation.kind))
     )
       return this.#applyOperationPrefix(
-        input, operations, source, current, contract,
-        beforeActiveLineage, preBatchReferenceIndex
+        input,
+        operations,
+        source,
+        current,
+        contract,
+        beforeActiveLineage,
+        preBatchReferenceIndex
       )
 
     const inputSha256 = planningPrefixInputSha256(input)
     const operationSha256s = operations.map(editCanonicalSha256V1)
     const cached = this.#planningPrefixCache
-    let reusable = cached !== undefined &&
+    let reusable =
+      cached !== undefined &&
       cached.inputSha256 === inputSha256 &&
       cached.operationSha256s.length <= operationSha256s.length &&
-      cached.operationSha256s.every((sha256, index) => sha256 === operationSha256s[index])
+      cached.operationSha256s.every(
+        (sha256, index) => sha256 === operationSha256s[index]
+      )
     if (reusable && cached)
     {
       try
       {
-        reusable = cached.handleVerifications.every((verification) =>
-          input.verifyHandle?.(structuredClone(verification.request)) ===
-          verification.expected
+        reusable = cached.handleVerifications.every(
+          (verification) =>
+            input.verifyHandle?.(structuredClone(verification.request)) ===
+            verification.expected
         )
       }
       catch
@@ -5651,32 +5693,36 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
         reusable = false
       }
     }
-    const seed = reusable && cached
-      ? clonePlanningPrefix(cached.prefix, source, contract)
-      : undefined
+    const seed =
+      reusable && cached
+        ? clonePlanningPrefix(cached.prefix, source, contract)
+        : undefined
     if (seed?.applied.length === operations.length) return seed
-    const handleVerifications: PlanningHandleVerificationV1[] = reusable && cached
-      ? structuredClone([...cached.handleVerifications])
-      : []
+    const handleVerifications: PlanningHandleVerificationV1[] =
+      reusable && cached ? structuredClone([...cached.handleVerifications]) : []
     let assetResolverUsed = false
     const trackedInput: EditTransactionInputV1 = {
       ...input,
-      ...(input.verifyHandle === undefined ? {} : {
-        verifyHandle: (request) =>
-        {
-          const retainedRequest = structuredClone(request)
-          const expected = input.verifyHandle!(request)
-          handleVerifications.push({ request: retainedRequest, expected })
-          return expected
-        },
-      }),
-      ...(input.resolveAdmittedAsset === undefined ? {} : {
-        resolveAdmittedAsset: (request) =>
-        {
-          assetResolverUsed = true
-          return input.resolveAdmittedAsset!(request)
-        },
-      }),
+      ...(input.verifyHandle === undefined
+        ? {}
+        : {
+            verifyHandle: (request) =>
+              {
+              const retainedRequest = structuredClone(request)
+              const expected = input.verifyHandle!(request)
+              handleVerifications.push({ request: retainedRequest, expected })
+              return expected
+            },
+          }),
+      ...(input.resolveAdmittedAsset === undefined
+        ? {}
+        : {
+            resolveAdmittedAsset: (request) =>
+              {
+              assetResolverUsed = true
+              return input.resolveAdmittedAsset!(request)
+            },
+          }),
     }
     const applied = this.#applyOperationPrefix(
       trackedInput,
@@ -5689,12 +5735,14 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
       seed
     )
     // keep one detached successful prefix; goal completion only sees its clone
-    this.#planningPrefixCache = assetResolverUsed ? undefined : {
-      inputSha256,
-      operationSha256s,
-      handleVerifications,
-      prefix: clonePlanningPrefix(applied, source, contract),
-    }
+    this.#planningPrefixCache = assetResolverUsed
+      ? undefined
+      : {
+          inputSha256,
+          operationSha256s,
+          handleVerifications,
+          prefix: clonePlanningPrefix(applied, source, contract),
+        }
     return applied
   }
 
@@ -5703,7 +5751,8 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
     request: EditOperationPlanningRequestV1
   ): Promise<EditOperationPlanningResultV1>
   {
-    const authorityId = retainedEditSemanticAuthorityV1(input).semanticAuthorityId
+    const authorityId =
+      retainedEditSemanticAuthorityV1(input).semanticAuthorityId
     const goal = (() =>
     {
       const parsed = parseContractDefinitionV1<SemanticEditOperationGoalV1>(
@@ -5736,8 +5785,12 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
     })
     assertOperationOrder([...prefix, goal as SemanticEditOperationV1])
     const [sourcePreflight, currentPreflight] = await Promise.all([
-      inspectSemanticEditArtifact(input.sourceBytes),
-      inspectSemanticEditArtifact(input.currentBytes),
+      inspectSemanticEditArtifact(input.sourceBytes, {
+        resourceProfile: input.resourceProfile,
+      }),
+      inspectSemanticEditArtifact(input.currentBytes, {
+        resourceProfile: input.resourceProfile,
+      }),
     ])
     const contract = parsedContract(input.changeContract)
     assertInputIdentities(input, sourcePreflight, currentPreflight, contract)
@@ -5965,14 +6018,19 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
     input: EditTransactionInputV1
   ): Promise<EditTransactionExecutionPlanV1>
   {
-    const authorityId = retainedEditSemanticAuthorityV1(input).semanticAuthorityId
+    const authorityId =
+      retainedEditSemanticAuthorityV1(input).semanticAuthorityId
     const batch = parsedBatch(input.canonicalTransaction, authorityId)
     assertExactHead(input, batch)
     assertOperationOrder(batch.operations)
     const contract = parsedContract(input.changeContract)
     const [sourcePreflight, currentPreflight] = await Promise.all([
-      inspectSemanticEditArtifact(input.sourceBytes),
-      inspectSemanticEditArtifact(input.currentBytes),
+      inspectSemanticEditArtifact(input.sourceBytes, {
+        resourceProfile: input.resourceProfile,
+      }),
+      inspectSemanticEditArtifact(input.currentBytes, {
+        resourceProfile: input.resourceProfile,
+      }),
     ])
     assertInputIdentities(input, sourcePreflight, currentPreflight, contract)
     const source = asProject(sourcePreflight, 'source')
@@ -6053,7 +6111,10 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
         'edit.internal_invariant',
         'applied operation batch reproduced the current candidate'
       )
-    const candidatePreflight = await inspectSemanticEditArtifact(candidateBytes)
+    const candidatePreflight = await inspectSemanticEditArtifact(
+      candidateBytes,
+      { resourceProfile: input.resourceProfile }
+    )
     const checkedCandidate = asProject(candidatePreflight, 'candidate')
     const applied = Object.freeze(
       preliminaryApplied.map((operation) =>
@@ -6161,13 +6222,18 @@ export class ProductionTransactionExecutorV1 implements EditTransactionExecutorV
       )
     const derivedExtensions = applied.flatMap((entry) =>
       entry.authorizationEvidence?.derivedExtensions
-        ? [{opId: entry.operation.opId, occurrenceId: entry.occurrenceId,
-            proof: entry.authorizationEvidence.derivedExtensions}]
+        ? [
+            {
+              opId: entry.operation.opId,
+              occurrenceId: entry.occurrenceId,
+              proof: entry.authorizationEvidence.derivedExtensions,
+            },
+          ]
         : []
     )
     const authorization = {
       ...deltaAuthorization,
-      ...(derivedExtensions.length > 0 ? {derivedExtensions} : {}),
+      ...(derivedExtensions.length > 0 ? { derivedExtensions } : {}),
       contractAuthorization,
       conflictProof,
       futureBindingLedger,

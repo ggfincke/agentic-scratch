@@ -14,11 +14,14 @@ import {
   defineScratchRecordValue,
   normalizeAssetsByPath,
   packSb3,
+  RESOURCE_PROFILE_NAMES_V1,
+  RESOURCE_PROFILES_V1,
   TURBOWARP_EXTENSION_ALLOWLIST_V1,
   type Block,
   type BlockEntry,
   type DerivedMediaAssetIdentity,
   type EditAdmissionLimits,
+  type ResourceProfileNameV1,
   type Sb3Limits,
 } from '@scratch-agent/sb3'
 import { ProjectIR } from '../project/project-ir.js'
@@ -94,6 +97,11 @@ import type {
   WorkspaceSequenceV2,
   WorkspaceScriptRootV2,
 } from './workspace-types.js'
+import {
+  WORKSPACE_EDITOR_SOURCE_PATH_V2,
+  parseWorkspaceEditorSourceV2,
+} from './workspace-editor.js'
+import { WorkspaceEditorRecorderV2 } from './workspace-editor-map.js'
 
 type WorkspaceSourceBuildLimitKeyV2 =
   'maximumSourceBytes' | 'maximumPreparedAssets' | 'maximumSourceFiles'
@@ -185,17 +193,89 @@ function deepFreeze<T>(value: T): T
   return value
 }
 
-function limitsFor(
-  input: WorkspaceCompilationInputV2['limits']
+// a host-only resource profile for one compile; workspace sources never carry one
+export interface WorkspaceResourceProfileInputV2
+{
+  readonly resourceProfile?: ResourceProfileNameV1
+}
+
+export interface WorkspaceBuildLimitTablesV2
+{
+  readonly defaults: Readonly<WorkspaceBuildLimitsV2>
+  readonly ceilings: Readonly<WorkspaceBuildLimitsV2>
+}
+
+// standard keeps the tables above; an elevated profile grants its whole budget & the hard source ceilings
+const BUILD_LIMIT_TABLES_V2 = Object.freeze(
+  Object.fromEntries(
+    RESOURCE_PROFILE_NAMES_V1.map((name) =>
+    {
+      if (name === 'standard')
+        return [
+          name,
+          Object.freeze({
+            defaults: WORKSPACE_BUILD_LIMITS_V2,
+            ceilings: HARD_WORKSPACE_BUILD_LIMITS_V2,
+          }),
+        ]
+      const profile = RESOURCE_PROFILES_V1[name]
+      const sources = {
+        maximumSourceBytes: HARD_WORKSPACE_BUILD_LIMITS_V2.maximumSourceBytes,
+        maximumPreparedAssets:
+          HARD_WORKSPACE_BUILD_LIMITS_V2.maximumPreparedAssets,
+        maximumSourceFiles: HARD_WORKSPACE_BUILD_LIMITS_V2.maximumSourceFiles,
+      }
+      return [
+        name,
+        Object.freeze({
+          defaults: Object.freeze({
+            ...workspaceAdmissionBuildLimitsV2(
+              profile.editDefaults,
+              profile.archiveDefaults
+            ),
+            ...sources,
+          }),
+          ceilings: Object.freeze({
+            ...workspaceAdmissionBuildLimitsV2(
+              profile.editCeilings,
+              profile.archiveCeilings
+            ),
+            ...sources,
+          }),
+        }),
+      ]
+    })
+  ) as Record<ResourceProfileNameV1, WorkspaceBuildLimitTablesV2>
+)
+
+function profileName(profile: unknown): ResourceProfileNameV1
+{
+  if (!(RESOURCE_PROFILE_NAMES_V1 as readonly unknown[]).includes(profile))
+    fail('limits', `unknown resource profile ${String(profile)}`)
+  return profile as ResourceProfileNameV1
+}
+
+export function workspaceBuildLimitTablesV2(
+  profile: ResourceProfileNameV1 = 'standard'
+): WorkspaceBuildLimitTablesV2
+{
+  return BUILD_LIMIT_TABLES_V2[profileName(profile)]
+}
+
+// every limit a build charges, resolved before compiling; options may set any key up to the profile's ceiling
+export function resolveWorkspaceBuildLimitsV2(
+  input: Partial<WorkspaceBuildLimitsV2> = {},
+  profile: ResourceProfileNameV1 = 'standard'
 ): WorkspaceBuildLimitsV2
 {
-  const limits = { ...WORKSPACE_BUILD_LIMITS_V2 }
+  const { defaults, ceilings } = workspaceBuildLimitTablesV2(profile)
+  const limits = { ...defaults }
   for (const [key, value] of Object.entries(input ?? {}))
   {
     if (!Object.hasOwn(limits, key))
       fail('limits', `unknown build limit ${key}`)
     const name = key as keyof WorkspaceBuildLimitsV2
-    const hard = HARD_WORKSPACE_BUILD_LIMITS_V2[name]
+    const hard = ceilings[name]
     if (!Number.isSafeInteger(value) || value < 0 || value > hard)
       fail(
         'limits',
@@ -204,6 +284,47 @@ function limitsFor(
     limits[name] = value
   }
   return limits
+}
+
+// the edit admission a build's baseline & candidate pass under these limits; keys no build limit names
+// keep the profile's defaults & reference pixels are a quarter of the decoded costume bytes
+export function workspaceEditAdmissionLimitsV2(
+  limits: Readonly<WorkspaceBuildLimitsV2>,
+  profile: ResourceProfileNameV1 = 'standard'
+): EditAdmissionLimits
+{
+  return {
+    ...RESOURCE_PROFILES_V1[profileName(profile)].editDefaults,
+    maxTargets: limits.maximumTargets,
+    maxBlockRecords: limits.maximumBlocks,
+    maxScriptRoots: limits.maximumScripts,
+    maxDeclarationRecords: limits.maximumDeclarations,
+    maxCostumeRecords: limits.maximumCostumes,
+    maxCostumesPerTarget: limits.maximumCostumesPerTarget,
+    maxPngDecodedRgbaBytes: limits.maximumDecodedCostumeBytes,
+    maxPngReferencePixels: Math.floor(limits.maximumDecodedCostumeBytes / 4),
+    maxRuntimeScalarSlots: limits.maximumRuntimeScalarSlots,
+    maxSoundRecords: limits.maximumSounds,
+    maxSoundsPerTarget: limits.maximumSoundsPerTarget,
+    maxIndexedSemanticRecords: limits.maximumIndexedSemanticRecords,
+    maxJsonNodes: limits.maximumJsonNodes,
+    maxMembersPerContainer: limits.maximumMembersPerContainer,
+    maxListItemsPerList: limits.maximumListItemsPerList,
+    maxStringCodeUnits: limits.maximumStringCodeUnits,
+  }
+}
+
+export function workspaceArchiveLimitsV2(
+  limits: Readonly<WorkspaceBuildLimitsV2>
+): Sb3Limits
+{
+  return {
+    maxCompressedBytes: limits.maximumSb3Bytes,
+    maxEntries: limits.maximumArchiveEntries,
+    maxProjectJsonBytes: limits.maximumProjectJsonBytes,
+    maxAssetBytes: limits.maximumBytesPerAsset,
+    maxTotalAssetBytes: limits.maximumAssetBytes,
+  }
 }
 
 // the longest string anywhere in a parsed source value
@@ -556,10 +677,11 @@ async function checkPrepared(
 }
 
 export async function compileScratchWorkspaceV2(
-  input: WorkspaceCompilationInputV2
+  input: WorkspaceCompilationInputV2 & WorkspaceResourceProfileInputV2
 ): Promise<WorkspaceCompilationResultV2>
 {
-  const limits = limitsFor(input.limits)
+  const resourceProfile = profileName(input.resourceProfile ?? 'standard')
+  const limits = resolveWorkspaceBuildLimitsV2(input.limits, resourceProfile)
   charge(
     'prepared asset count',
     input.preparedAssets.length,
@@ -618,6 +740,16 @@ export async function compileScratchWorkspaceV2(
     )
     return file.bytes
   }
+  // a declared sidecar must be in the closure; an undeclared one at the fixed path still installs (in-process hosts)
+  const editorSourcePath =
+    originalManifest.editorSourcePath ??
+    (sourceByPath.has(WORKSPACE_EDITOR_SOURCE_PATH_V2)
+      ? WORKSPACE_EDITOR_SOURCE_PATH_V2
+      : undefined)
+  const editorSource =
+    editorSourcePath === undefined
+      ? undefined
+      : parseWorkspaceEditorSourceV2(sourceJSON(editorSourcePath))
   const baselineHash = sha256(baselineBytes)
   if (manifest.baseline.kind === 'selectedProject')
   {
@@ -630,35 +762,12 @@ export async function compileScratchWorkspaceV2(
         'selected artifact identity differs from the immutable source'
       )
   }
-  const editLimits = {
-    ...DEFAULT_EDIT_ADMISSION_LIMITS,
-    maxTargets: limits.maximumTargets,
-    maxBlockRecords: limits.maximumBlocks,
-    maxScriptRoots: limits.maximumScripts,
-    maxDeclarationRecords: limits.maximumDeclarations,
-    maxCostumeRecords: limits.maximumCostumes,
-    maxCostumesPerTarget: limits.maximumCostumesPerTarget,
-    maxPngDecodedRgbaBytes: limits.maximumDecodedCostumeBytes,
-    maxPngReferencePixels: Math.floor(limits.maximumDecodedCostumeBytes / 4),
-    maxRuntimeScalarSlots: limits.maximumRuntimeScalarSlots,
-    maxSoundRecords: limits.maximumSounds,
-    maxSoundsPerTarget: limits.maximumSoundsPerTarget,
-    maxIndexedSemanticRecords: limits.maximumIndexedSemanticRecords,
-    maxJsonNodes: limits.maximumJsonNodes,
-    maxMembersPerContainer: limits.maximumMembersPerContainer,
-    maxListItemsPerList: limits.maximumListItemsPerList,
-    maxStringCodeUnits: limits.maximumStringCodeUnits,
-  }
-  const archiveLimits = {
-    maxCompressedBytes: limits.maximumSb3Bytes,
-    maxEntries: limits.maximumArchiveEntries,
-    maxProjectJsonBytes: limits.maximumProjectJsonBytes,
-    maxAssetBytes: limits.maximumBytesPerAsset,
-    maxTotalAssetBytes: limits.maximumAssetBytes,
-  }
+  const editLimits = workspaceEditAdmissionLimitsV2(limits, resourceProfile)
+  const archiveLimits = workspaceArchiveLimitsV2(limits)
   const admitted = await admitSb3ForEdit(baselineBytes, {
     editLimits,
     limits: archiveLimits,
+    resourceProfile,
   })
   const baseline = ProjectIR.fromProjectJson(admitted.project, admitted.assets)
   const candidate = ProjectIR.fromProjectJson(
@@ -1115,6 +1224,7 @@ export async function compileScratchWorkspaceV2(
       fail(targetSource.id, 'compiled target must have a costume')
   }
   const procedures = new Map<string, ProcedureBinding>()
+  const editor = new WorkspaceEditorRecorderV2()
   const lowerer = new StandardBlockLowererV2({
     ...(extensionProfile === undefined ? {} : { extensionProfile }),
     resolveEntity: resolver(bindings, stageIndex, candidate),
@@ -1245,7 +1355,16 @@ export async function compileScratchWorkspaceV2(
     }
   for (const binding of procedures.values())
   {
-    if (!binding.source.body) continue
+    if (!binding.source.body)
+    {
+      editor.record(
+        'procedure',
+        binding.logicalId,
+        binding.targetIndex,
+        binding.definitionId
+      )
+      continue
+    }
     const graph = lowerer.lowerStatementSequence(
       candidate,
       binding.targetIndex,
@@ -1254,6 +1373,13 @@ export async function compileScratchWorkspaceV2(
     )
     reserveGraph(graph)
     install(candidate, binding.targetIndex, graph)
+    editor.record(
+      'procedure',
+      binding.logicalId,
+      binding.targetIndex,
+      binding.definitionId,
+      graph.aliasBlockIds
+    )
     const target = candidate.json.targets[binding.targetIndex]!
     ;(target.blocks[binding.definitionId] as Block).next = graph.rootId
     ;(target.blocks[graph.rootId] as Block).parent = binding.definitionId
@@ -1279,6 +1405,13 @@ export async function compileScratchWorkspaceV2(
       )
       reserveGraph(graph)
       install(candidate, targetIndex, graph)
+      editor.record(
+        'script',
+        ref.id,
+        targetIndex,
+        graph.rootId,
+        graph.aliasBlockIds
+      )
       scriptReferences.push({
         entityKind: 'script',
         logicalId: ref.id,
@@ -1380,6 +1513,8 @@ export async function compileScratchWorkspaceV2(
   for (const clip of manifest.clips ?? [])
     if (!targetIndexes.has(clip.targetId))
       fail(clip.id, 'clip target ID is absent')
+  // sidecar comments go in before compaction, so a commented reporter keeps its block record
+  editor.install(candidate, editorSource, targetIndexes, stageIndex)
   // the blocks this compile installed leave in the compact shape both vms run the same; every block the baseline
   // carried keeps its bytes (new ids never reuse a baseline id)
   compactProjectJson(
@@ -1427,9 +1562,11 @@ export async function compileScratchWorkspaceV2(
     ? await admitSb3ForEdit(candidateBytes, {
         editLimits,
         limits: archiveLimits,
+        resourceProfile,
       })
     : await admitPackedProjectForEdit(candidateJsonText, assets, {
         editLimits,
+        resourceProfile,
       })
   const diff = computeProjectDelta(baseline, candidate)
   const sourceFiles = files
@@ -1533,5 +1670,6 @@ export async function compileScratchWorkspaceV2(
     candidate,
     candidateBytes,
     diff: deepFreeze(diff),
+    editor: deepFreeze(editor.sourceMap(candidate, plan)),
   }
 }

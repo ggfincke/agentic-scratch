@@ -4,12 +4,17 @@
 import { open } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
-import { scanStrictJson } from '@scratch-agent/sb3'
+import {
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+  scanStrictJson,
+} from '@scratch-agent/sb3'
 import type { AuthoringOperatorPermissionsV1 } from '@scratch-agent/edit'
 
 export interface AuthoringHostConfigurationV1
 {
   readonly schemaVersion: 1
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly permissions: AuthoringOperatorPermissionsV1
 }
 
@@ -74,7 +79,8 @@ export async function readAuthoringHostConfigurationV1(
   if (
     raw.schemaVersion !== 1 ||
     Object.keys(raw).some(
-      (key) => !['schemaVersion', 'permissions'].includes(key)
+      (key) =>
+        !['schemaVersion', 'permissions', 'resourceProfile'].includes(key)
     )
   )
     throw new Error(
@@ -86,6 +92,7 @@ export async function readAuthoringHostConfigurationV1(
     Array.isArray(raw.permissions)
   )
     throw new Error('operator permissions must be an object')
+  resourceProfileV1(raw.resourceProfile as ResourceProfileNameV1 | undefined)
   const permissions = raw.permissions as Record<string, unknown>
   if (
     Object.keys(permissions).some(

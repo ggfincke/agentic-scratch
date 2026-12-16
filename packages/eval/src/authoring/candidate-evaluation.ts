@@ -16,6 +16,8 @@ import {
   browserRuntimeIdentity,
   collectVersions,
   executeProfileScenarioV1,
+  profileStartupBudgetMsV1,
+  runtimeObservationCeilingV1,
   hashScenario,
   isRunnerIssueError,
   nodeRuntimeDescriptor,
@@ -29,6 +31,7 @@ import {
 } from '@scratch-agent/runner'
 import {
   resolveHardBoundedSb3Limits,
+  resolveEditAdmissionLimits,
   TURBOWARP_EXTENSION_ALLOWLIST_V1,
   type Sb3LimitOptions,
 } from '@scratch-agent/sb3'
@@ -271,6 +274,17 @@ function evidenceBytes(value: unknown): Uint8Array
 }
 
 // v3 traces snapshot every admitted list, so they hash under trace limits
+function observationLimits(options: AuthoringTraceLimitOptionsV1 = {})
+{
+  const { resourceProfile, ...requested } = options
+  if (!resourceProfile) return {}
+  return {
+    observationCeiling: runtimeObservationCeilingV1(
+      resolveEditAdmissionLimits(requested, resourceProfile)
+    ),
+  }
+}
+
 function traceHash(
   trace: unknown,
   version: 2 | 3,
@@ -381,7 +395,10 @@ function usesTurboWarpExtensions(
     return false
   const project = candidateProjectJson(
     request.candidateBytes,
-    resolveHardBoundedSb3Limits(request.archiveLimits).maxProjectJsonBytes
+    resolveHardBoundedSb3Limits(
+      request.archiveLimits,
+      request.editLimits?.resourceProfile
+    ).maxProjectJsonBytes
   )
   const urls = record(project) ? project.extensionURLs : undefined
   return (
@@ -628,6 +645,9 @@ function preparePolicy(
   policySha256: string
 }
 {
+  const startupMs = profileStartupBudgetMsV1(
+    request.editLimits?.resourceProfile
+  )
   const targets = prepareTargets(request.runtimeTargets)
   const turboWarpExtensions = usesTurboWarpExtensions(request, targets)
   const suppliedScenarios = request.scenarios ?? []
@@ -727,6 +747,7 @@ function preparePolicy(
           ? AUTHORING_EVALUATION_POLICY_V2
           : AUTHORING_EVALUATION_POLICY_V3),
         ...(turboWarpExtensions ? TURBOWARP_EXTENSION_LANE_POLICY : {}),
+        ...(startupMs ? { maxBrowserStartupMs: startupMs } : {}),
       },
       targets,
       scenarios,
@@ -950,8 +971,10 @@ function validateCandidateEvaluation(
         !(request.candidateBytes instanceof Uint8Array) ||
         request.candidateBytes.byteLength < 1 ||
         request.candidateBytes.byteLength >
-          resolveHardBoundedSb3Limits(request.archiveLimits)
-            .maxCompressedBytes ||
+          resolveHardBoundedSb3Limits(
+            request.archiveLimits,
+            request.editLimits?.resourceProfile
+          ).maxCompressedBytes ||
         sha256(request.candidateBytes) !== request.candidateSha256
       )
         throw new Error(
@@ -1242,7 +1265,10 @@ async function evaluateCandidate(
       !(request.candidateBytes instanceof Uint8Array) ||
       request.candidateBytes.byteLength < 1 ||
       request.candidateBytes.byteLength >
-        resolveHardBoundedSb3Limits(request.archiveLimits).maxCompressedBytes
+        resolveHardBoundedSb3Limits(
+          request.archiveLimits,
+          request.editLimits?.resourceProfile
+        ).maxCompressedBytes
     )
       throw new Error(
         'candidate bytes exceed the bounded Scratch archive input profile'
@@ -1294,6 +1320,7 @@ async function evaluateCandidate(
     assertEvaluationActive(request.signal)
     result.inspection = await inspectSelectedProject(bytes, {
       archiveLimits: request.archiveLimits,
+      resourceProfile: request.editLimits?.resourceProfile,
       turboWarpOnly:
         policy.targets.length > 0 &&
         policy.targets.every((target) => target.runtime === 'turbowarp'),
@@ -1331,10 +1358,12 @@ async function evaluateCandidate(
               ? await runScenario(bytes, scenario.scenario)
               : await executeProfileScenarioV1(bytes, scenario.scenario, {
                   profile: profileForLane(policy.targets, lane)!,
+                  ...observationLimits(request.editLimits),
                   screenshotDir: directory,
                   maxDurationMs:
                     AUTHORING_EVALUATION_POLICY_V2.maxRuntimeDurationMs,
                   archiveLimits: request.archiveLimits,
+                  resourceProfile: request.editLimits?.resourceProfile,
                   signal: request.signal,
                 })
           assertEvaluationActive(request.signal)

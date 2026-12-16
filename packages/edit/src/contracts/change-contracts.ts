@@ -24,7 +24,12 @@ import {
   type CanonicalJsonValue,
 } from '@scratch-agent/sb3/canonical-json'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
-import { scanStrictJson, StrictJsonScanError } from '@scratch-agent/sb3'
+import {
+  scanStrictJson,
+  StrictJsonScanError,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
+import { editResourceProfileV1 } from '@scratch-agent/eval'
 
 import { immutableCopyV1 as immutableCopy } from '../support/internal-values.js'
 
@@ -115,6 +120,8 @@ interface EditChangeContractRegistryOptionsV1
 {
   readonly hostDefaultLimits: Readonly<Record<EditLimitKeyV1, number>>
   readonly hostHardLimits: Readonly<Record<EditLimitKeyV1, number>>
+  // host-only profile whose phase 8 table bounds the host limits; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly registrationLimits?: Partial<ChangeContractRegistryLimitsV1>
   readonly retainedPolicyLimits?: Partial<RetainedPolicyRegistryLimitsV1>
 }
@@ -288,7 +295,8 @@ function dataPropertyDescriptors(
 
 function normalizeHostLimits(
   defaultInput: unknown,
-  hardInput: unknown
+  hardInput: unknown,
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): {
   readonly defaultLimits: Readonly<Record<EditLimitKeyV1, number>>
   readonly hardLimits: Readonly<Record<EditLimitKeyV1, number>>
@@ -325,31 +333,35 @@ function normalizeHostLimits(
 
   const defaultLimits = Object.create(null) as Record<EditLimitKeyV1, number>
   const hardLimits = Object.create(null) as Record<EditLimitKeyV1, number>
+  const profilePolicy = editResourceProfileV1(resourceProfile).resourcePolicy
   for (const key of authorityKeys)
   {
     const defaultValue = defaultDescriptors[key]!.value
     const hardMaximum = hardDescriptors[key]!.value
     const authority = PHASE_8_EDIT_LIMIT_AUTHORITY_V1[key]
+    // a host profile's table may raise the approved default & hard maximum, never lower them
+    const approvedDefault = profilePolicy[authority.resourcePolicyKey]
+    const approvedHard = Math.max(authority.hardMaximum, approvedDefault)
     if (
       !Number.isSafeInteger(defaultValue) ||
       (defaultValue as number) < 0 ||
-      (defaultValue as number) > authority.defaultValue
+      (defaultValue as number) > approvedDefault
     )
     {
       fail(
         'host-limit-invalid',
-        `host default limit ${key} must be a nonnegative safe integer no larger than the approved default ${authority.defaultValue}`
+        `host default limit ${key} must be a nonnegative safe integer no larger than the approved default ${approvedDefault}`
       )
     }
     if (
       !Number.isSafeInteger(hardMaximum) ||
       (hardMaximum as number) < 0 ||
-      (hardMaximum as number) > authority.hardMaximum
+      (hardMaximum as number) > approvedHard
     )
     {
       fail(
         'host-limit-invalid',
-        `host hard limit ${key} must be a nonnegative safe integer no larger than the approved hard maximum ${authority.hardMaximum}`
+        `host hard limit ${key} must be a nonnegative safe integer no larger than the approved hard maximum ${approvedHard}`
       )
     }
     if ((defaultValue as number) > (hardMaximum as number))
@@ -768,7 +780,8 @@ export class EditChangeContractRegistryV1
   {
     const hostLimits = normalizeHostLimits(
       options.hostDefaultLimits,
-      options.hostHardLimits
+      options.hostHardLimits,
+      options.resourceProfile
     )
     this.#defaultLimits = hostLimits.defaultLimits
     this.#hardLimits = hostLimits.hardLimits

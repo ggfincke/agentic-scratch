@@ -2,12 +2,13 @@
 // validate bounded logical sources before any workspace graph construction
 
 import {
-  HARD_EDIT_ADMISSION_LIMITS,
   HARD_SB3_LIMITS,
   TURBOWARP_EXTENSION_ALLOWLIST_V1,
+  WIDEST_EDIT_ADMISSION_LIMITS_V1 as SHAPE_LIMITS,
   scanStrictJson,
 } from '@scratch-agent/sb3'
 import { canonicalProcedureSignatureV1 } from '../edit/operations/procedure-operations.js'
+import { MAX_STATEMENT_SEQUENCE_BLOCKS_V2 } from '../edit/standard-authoring/semantic-validation.js'
 import { editEvidenceCanonicalSha256V1 } from '../edit/operations/target-operations.js'
 import type { AnimationClipV2 } from './animation-clips.js'
 import type {
@@ -127,11 +128,11 @@ function scalar(value: unknown, path: string): void
     )
   else if (
     typeof value === 'string' &&
-    value.length > HARD_EDIT_ADMISSION_LIMITS.maxStringCodeUnits
+    value.length > SHAPE_LIMITS.maxStringCodeUnits
   )
     workspaceSourceFailureV2(
       path,
-      `scalar string exceeds ${HARD_EDIT_ADMISSION_LIMITS.maxStringCodeUnits} code units`
+      `scalar string exceeds ${SHAPE_LIMITS.maxStringCodeUnits} code units`
     )
 }
 
@@ -382,10 +383,10 @@ function uniqueIds(
   }
 }
 
-// shape checks stop at the hard ceilings; the compiler charges each build's resolved limits
+// shape checks stop at the widest profile's ceilings; the compiler charges each build's resolved limits
 function decode(value: unknown): unknown
 {
-  const limits = HARD_EDIT_ADMISSION_LIMITS
+  const limits = SHAPE_LIMITS
   const scanned = scanStrictJson(
     value instanceof Uint8Array || typeof value === 'string'
       ? value
@@ -419,6 +420,7 @@ export function parseScratchWorkspaceManifestV2(
     'runtimeTargets',
     'extensionProfile',
     'extensionStorage',
+    'editorSourcePath',
     'scenarios',
     'assertions',
     'output',
@@ -441,7 +443,7 @@ export function parseScratchWorkspaceManifestV2(
   }
   else
     workspaceSourceFailureV2('workspace/baseline', 'unsupported baseline kind')
-  const targets = array(v.targets, 'workspace/targets', 256)
+  const targets = array(v.targets, 'workspace/targets', SHAPE_LIMITS.maxTargets)
   const declarationIds = new Set<string>()
   const procedureIds = new Set<string>()
   const scriptIds = new Set<string>()
@@ -468,7 +470,11 @@ export function parseScratchWorkspaceManifestV2(
     if (t.existing !== undefined) binding(t.existing, `${path}/existing`)
     if (t.logicMode !== undefined)
       choice(t.logicMode, `${path}/logicMode`, ['append', 'replace'])
-    const declarations = array(t.declarations ?? [], `${path}/declarations`)
+    const declarations = array(
+      t.declarations ?? [],
+      `${path}/declarations`,
+      SHAPE_LIMITS.maxDeclarationRecords
+    )
     for (const [j, declaration] of declarations.entries())
     {
       const p = `${path}/declarations/${j}`
@@ -496,7 +502,7 @@ export function parseScratchWorkspaceManifestV2(
         array(
           d.initialItems ?? [],
           `${p}/initialItems`,
-          HARD_EDIT_ADMISSION_LIMITS.maxListItemsPerList
+          SHAPE_LIMITS.maxListItemsPerList
         ).forEach((item) => scalar(item, p))
       }
       else object(d, p, ['id', 'kind', 'name', 'existing'])
@@ -507,8 +513,8 @@ export function parseScratchWorkspaceManifestV2(
         t[key] ?? [],
         `${path}/${key}`,
         key === 'costumes'
-          ? HARD_EDIT_ADMISSION_LIMITS.maxCostumesPerTarget
-          : HARD_EDIT_ADMISSION_LIMITS.maxSoundsPerTarget
+          ? SHAPE_LIMITS.maxCostumesPerTarget
+          : SHAPE_LIMITS.maxSoundsPerTarget
       ).entries())
       {
         const p = `${path}/${key}/${j}`
@@ -525,7 +531,11 @@ export function parseScratchWorkspaceManifestV2(
       }
     for (const key of ['procedures', 'scripts'])
     {
-      const rows = array(t[key] ?? [], `${path}/${key}`)
+      const rows = array(
+        t[key] ?? [],
+        `${path}/${key}`,
+        SHAPE_LIMITS.maxScriptRoots
+      )
       rows.forEach((row, j) =>
       {
         const p = `${path}/${key}/${j}`
@@ -697,6 +707,8 @@ export function parseScratchWorkspaceManifestV2(
     if (new TextEncoder().encode(JSON.stringify(storage)).byteLength > 4096)
       workspaceSourceFailureV2(path, 'extension storage exceeds 4096 bytes')
   }
+  if (v.editorSourcePath !== undefined)
+    workspaceRelativePathV2(v.editorSourcePath, 'workspace/editorSourcePath')
   const scenarios = array(v.scenarios ?? [], 'workspace/scenarios', 64)
   scenarios.forEach((s, i) =>
   {
@@ -729,7 +741,11 @@ export function parseScratchWorkspaceManifestV2(
 function sequence(value: unknown, path: string): void
 {
   const v = object(value, path, ['blocks'])
-  const blocks = array(v.blocks, `${path}/blocks`, 25000)
+  const blocks = array(
+    v.blocks,
+    `${path}/blocks`,
+    MAX_STATEMENT_SEQUENCE_BLOCKS_V2
+  )
   if (blocks.length === 0)
     workspaceSourceFailureV2(path, 'statement sequence must not be empty')
   blocks.forEach((b, i) => block(b, `${path}/blocks/${i}`))

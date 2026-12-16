@@ -1,6 +1,13 @@
 // packages/sb3/src/edit-admission/edit-admission-limits.ts
 // frozen default & hard resource ceilings for edit admission
 
+import {
+  DEFAULT_SB3_LIMITS,
+  HARD_SB3_LIMITS,
+  LARGE_PROJECT_SB3_LIMITS,
+  type Sb3Limits,
+} from '../admission/limits.js'
+
 export interface EditAdmissionLimits
 {
   maxJsonDepth: number
@@ -91,7 +98,8 @@ export const HARD_EDIT_ADMISSION_LIMITS: Readonly<EditAdmissionLimits> =
     maxProcedureParametersTotal: 8_192,
     maxProcedureMutationStringBytes: 256 * 1024,
     maxProcedureMutationStringsTotalBytes: 4 * 1024 * 1024,
-    maxListItemsPerList: 100_000,
+    // launch base's wet foreground stores 138,845 native pixel runs in one list
+    maxListItemsPerList: 150_000,
     maxMonitorParamsPerMonitor: 128,
     maxMonitorListSnapshotItemsPerMonitor: 50_000,
     maxRuntimeScalarSlots: 4_000_000,
@@ -114,15 +122,109 @@ export const HARD_EDIT_ADMISSION_LIMITS: Readonly<EditAdmissionLimits> =
     maxPngDecodedRgbaBytes: 1024 * 1024 * 1024,
   })
 
+export const RESOURCE_PROFILE_NAMES_V1 = [
+  'standard',
+  'large-project',
+  'compact-media',
+] as const
+
+export type ResourceProfileNameV1 = (typeof RESOURCE_PROFILE_NAMES_V1)[number]
+
+// a trusted host's resource budget; only host code selects one, & files or requests may only lower its limits
+export interface ResourceProfileV1
+{
+  readonly name: ResourceProfileNameV1
+  // the budget when the host names no limit
+  readonly editDefaults: Readonly<EditAdmissionLimits>
+  // the most any option may raise a limit to
+  readonly editCeilings: Readonly<EditAdmissionLimits>
+  readonly archiveDefaults: Readonly<Sb3Limits>
+  readonly archiveCeilings: Readonly<Sb3Limits>
+}
+
+function elevatedProfile(
+  name: ResourceProfileNameV1,
+  raised: Partial<EditAdmissionLimits>
+): ResourceProfileV1
+{
+  const edit = Object.freeze({ ...HARD_EDIT_ADMISSION_LIMITS, ...raised })
+  const archive =
+    name === 'large-project' ? LARGE_PROJECT_SB3_LIMITS : HARD_SB3_LIMITS
+  return Object.freeze({
+    name,
+    editDefaults: edit,
+    editCeilings: edit,
+    archiveDefaults: archive,
+    archiveCeilings: archive,
+  })
+}
+
+// standard keeps the untrusted defaults; large-project fits msis3's hfr campaign (3.75M slots) & compact-media its
+// compact scratch campaign (897,062,549 reference pixels) w/ a decoded budget 4 bytes under 4 GiB
+export const RESOURCE_PROFILES_V1: Readonly<
+  Record<ResourceProfileNameV1, ResourceProfileV1>
+> = Object.freeze({
+  standard: Object.freeze({
+    name: 'standard',
+    editDefaults: DEFAULT_EDIT_ADMISSION_LIMITS,
+    editCeilings: HARD_EDIT_ADMISSION_LIMITS,
+    archiveDefaults: DEFAULT_SB3_LIMITS,
+    archiveCeilings: HARD_SB3_LIMITS,
+  }),
+  'large-project': elevatedProfile('large-project', {
+    // independent module tables took 9,552,452 slots in the 14-module capacity run
+    maxRuntimeScalarSlots: 10_000_000,
+    // the 14-module stress workspace references 369,750,455 pixels before lowering
+    maxPngDecodedRgbaBytes: 2 * 1024 * 1024 * 1024,
+    maxPngReferencePixels: 536_870_912,
+    maxBlockRecords: 1_000_000,
+    maxIndexedSemanticRecords: 2_000_000,
+    maxJsonNodes: 32_000_000,
+  }),
+  'compact-media': elevatedProfile('compact-media', {
+    maxPngDecodedRgbaBytes: 4_294_967_292,
+    maxPngReferencePixels: 1_073_741_823,
+  }),
+})
+
+export function resourceProfileV1(
+  name: ResourceProfileNameV1 = 'standard'
+): ResourceProfileV1
+{
+  if (!(RESOURCE_PROFILE_NAMES_V1 as readonly unknown[]).includes(name))
+    throw new RangeError(`unknown resource profile ${String(name)}`)
+  return RESOURCE_PROFILES_V1[name]
+}
+
+// the widest ceiling any profile allows per key; source shape checks stop here & builds charge their resolved limits
+export const WIDEST_EDIT_ADMISSION_LIMITS_V1: Readonly<EditAdmissionLimits> =
+  Object.freeze(
+    Object.fromEntries(
+      Object.keys(HARD_EDIT_ADMISSION_LIMITS).map((key) => [
+        key,
+        Math.max(
+          ...RESOURCE_PROFILE_NAMES_V1.map(
+            (name) =>
+              RESOURCE_PROFILES_V1[name].editCeilings[
+                key as keyof EditAdmissionLimits
+              ]
+          )
+        ),
+      ])
+    ) as unknown as EditAdmissionLimits
+  )
+
 export function resolveEditAdmissionLimits(
-  options: EditAdmissionLimitOptions = {}
+  options: EditAdmissionLimitOptions = {},
+  profile: ResourceProfileNameV1 = 'standard'
 ): EditAdmissionLimits
 {
-  const limits = { ...DEFAULT_EDIT_ADMISSION_LIMITS, ...options }
+  const { editDefaults, editCeilings } = resourceProfileV1(profile)
+  const limits = { ...editDefaults, ...options }
   for (const key of Object.keys(limits) as Array<keyof EditAdmissionLimits>)
   {
     const value = limits[key]
-    const hard = HARD_EDIT_ADMISSION_LIMITS[key]
+    const hard = editCeilings[key]
     if (!Number.isSafeInteger(value) || value < 0 || value > hard)
     {
       throw new RangeError(

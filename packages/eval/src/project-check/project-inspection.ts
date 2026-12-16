@@ -10,6 +10,7 @@ import {
   scratchRecordValue,
   validateAdmittedSb3,
   validateAdmittedTurboWarpSb3,
+  type ResourceProfileNameV1,
   type Sb3AdmissionMetrics,
   type Sb3Admission,
   type Sb3Limits,
@@ -261,10 +262,17 @@ function emptySelectedProjectInspection(
 // ceilings; turboWarpOnly marks a check whose runtime targets are all turbowarp
 export async function inspectSelectedProject(
   bytes: Uint8Array,
-  options: { archiveLimits?: Sb3LimitOptions; turboWarpOnly?: boolean } = {}
+  options: {
+    archiveLimits?: Sb3LimitOptions
+    turboWarpOnly?: boolean
+    resourceProfile?: ResourceProfileNameV1
+  } = {}
 ): Promise<SelectedProjectInspection>
 {
-  const limits = resolveHardBoundedSb3Limits(options.archiveLimits)
+  const limits = resolveHardBoundedSb3Limits(
+    options.archiveLimits,
+    options.resourceProfile
+  )
   const result = emptySelectedProjectInspection(bytes)
   let admission
   try

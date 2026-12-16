@@ -1,6 +1,8 @@
 // packages/ir/src/edit/operations/target-operations.ts
 // resolve, guard, apply, & prove exact target-family semantic edits
 
+import { createHash } from 'node:crypto'
+
 import {
   defineScratchRecordValue,
   HARD_EDIT_ADMISSION_LIMITS,
@@ -12,7 +14,7 @@ import {
 import {
   CanonicalJsonError,
   canonicalJsonBytesV1,
-  canonicalJsonV1,
+  writeCanonicalJsonV1,
 } from '@scratch-agent/sb3/canonical-json'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
@@ -195,9 +197,8 @@ function editError(
   throw new TargetOperationError(code, message, matchCount)
 }
 
-// the evidence a plan hashes (a project delta, an entity set) spells every block or record it covers with both sides of
-// the change, so it holds several times the nodes of the project.json the admission ceiling bounds, and keys one object
-// by every one of them; the hash is a receipt, not an admission, so its bounds sit at four times the project's
+// a delta stores both versions of each changed record, plus attribution & ownership
+// the receipt therefore needs more nodes than the project it describes
 export const EDIT_EVIDENCE_CANONICAL_LIMITS_V1 = Object.freeze({
   maxDepth: HARD_EDIT_ADMISSION_LIMITS.maxJsonDepth + 32,
   maxNodes:
@@ -218,13 +219,14 @@ const CANONICAL_RESOURCE_LIMIT_CODES = new Set([
   'string-length',
 ])
 
-export function editEvidenceCanonicalBytesV1(value: unknown): Uint8Array
+function writeCanonicalEvidence(
+  value: unknown,
+  write: (chunk: string) => void
+): void
 {
   try
   {
-    return new TextEncoder().encode(
-      canonicalJsonV1(value, EDIT_EVIDENCE_CANONICAL_LIMITS_V1)
-    )
+    writeCanonicalJsonV1(value, write, EDIT_EVIDENCE_CANONICAL_LIMITS_V1)
   }
   catch (error)
   {
@@ -240,9 +242,28 @@ export function editEvidenceCanonicalBytesV1(value: unknown): Uint8Array
   }
 }
 
+export function editEvidenceCanonicalBytesV1(value: unknown): Uint8Array
+{
+  const parts: Uint8Array[] = []
+  const encoder = new TextEncoder()
+  writeCanonicalEvidence(value, (chunk) => parts.push(encoder.encode(chunk)))
+  if (parts.length === 1) return parts[0]!
+  const bytes = new Uint8Array(parts.reduce((n, part) => n + part.length, 0))
+  let offset = 0
+  for (const part of parts)
+  {
+    bytes.set(part, offset)
+    offset += part.length
+  }
+  return bytes
+}
+
+// a large workspace delta can exceed the engine's maximum string length
 export function editEvidenceCanonicalSha256V1(value: unknown): string
 {
-  return sha256Hex(editEvidenceCanonicalBytesV1(value))
+  const digest = createHash('sha256')
+  writeCanonicalEvidence(value, (chunk) => digest.update(chunk))
+  return digest.digest('hex')
 }
 
 const canonicalSha256 = editEvidenceCanonicalSha256V1

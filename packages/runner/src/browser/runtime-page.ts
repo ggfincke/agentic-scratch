@@ -18,6 +18,7 @@ import {
 import {
   clampRuntimeObservationCaps,
   createRuntimeObservationBudget,
+  validateRuntimeObservationCeilingV1,
 } from '../observation/observation.js'
 import {
   captureRuntimeObservationV1,
@@ -389,10 +390,13 @@ export function installRuntimePage(host: BrowserRuntimePageHost): void
       const snapshot = readSnapshot(runtime, tick, label)
       return { ...snapshot, visual: readVisual(host.renderer, runtime) }
     },
-    beginRuntimeObservation(caps, carriedAttemptTraceBytes = 0): void
+    beginRuntimeObservation(caps, carriedAttemptTraceBytes = 0, ceiling): void
     {
       runtimeObservationBudget = createRuntimeObservationBudget(
-        clampRuntimeObservationCaps(caps),
+        clampRuntimeObservationCaps(
+          caps,
+          validateRuntimeObservationCeilingV1(ceiling)
+        ),
         carriedAttemptTraceBytes
       )
     },

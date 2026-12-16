@@ -1106,6 +1106,21 @@ function* projectMediaReferences(
   }
 }
 
+// static PNG references charge their own inflate budget, never the APNG one; it grows w/ the decoded budget so a
+// project whose decoded RGBA fits never stops on inflate work first
+export function pngStaticInflatedSampleBudgetV1(
+  limits: Pick<
+    EditAdmissionLimits,
+    'maxPngDecodedRgbaBytes' | 'maxApngCumulativeInflatedSampleBytes'
+  >
+): number
+{
+  return Math.max(
+    limits.maxPngDecodedRgbaBytes,
+    limits.maxApngCumulativeInflatedSampleBytes
+  )
+}
+
 export async function classifyProjectMedia(
   project: ProjectJson,
   inputAssets: readonly Asset[],
@@ -1228,6 +1243,9 @@ export async function classifyProjectMedia(
   let pngReferencePixels = 0
   let pngReferenceAnimationPixels = 0
   let pngReferenceInflatedSampleBytes = 0
+  let staticInflatedSampleBytes = 0
+  let animatedInflatedSampleBytes = 0
+  const staticInflatedSampleBudget = pngStaticInflatedSampleBudgetV1(limits)
   for (const { kind, media } of projectMediaReferences(project))
   {
     const classification = byPath.get(mediaPath(media))
@@ -1237,9 +1255,13 @@ export async function classifyProjectMedia(
     else pngSoundReferences++
     pngReferencePixels += classification.canvasPixels
     pngReferenceAnimationPixels += classification.cumulativeFramePixels
-    pngReferenceInflatedSampleBytes +=
+    const inflatedSampleBytes =
       classification.inflatedSampleBytes +
       classification.cumulativeFrameInflatedSampleBytes
+    pngReferenceInflatedSampleBytes += inflatedSampleBytes
+    if (classification.features.apng)
+      animatedInflatedSampleBytes += inflatedSampleBytes
+    else staticInflatedSampleBytes += inflatedSampleBytes
     if (pngReferencePixels > limits.maxPngReferencePixels)
     {
       return fail(
@@ -1249,8 +1271,9 @@ export async function classifyProjectMedia(
     }
     if (
       pngReferenceAnimationPixels > limits.maxApngCumulativeFramePixels ||
-      pngReferenceInflatedSampleBytes >
-        limits.maxApngCumulativeInflatedSampleBytes
+      animatedInflatedSampleBytes >
+        limits.maxApngCumulativeInflatedSampleBytes ||
+      staticInflatedSampleBytes > staticInflatedSampleBudget
     )
     {
       return fail(

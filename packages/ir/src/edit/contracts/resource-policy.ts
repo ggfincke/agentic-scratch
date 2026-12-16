@@ -1007,8 +1007,35 @@ function indexEditLimitAuthority(): Readonly<
 
 export const PHASE_8_EDIT_LIMIT_AUTHORITY_V1 = indexEditLimitAuthority()
 
+// a host resource profile may only raise the frozen defaults, key for key
+function validatedCeiling(ceiling: unknown): ResolvedPhase8ResourcePolicy
+{
+  if (typeof ceiling !== 'object' || ceiling === null || Array.isArray(ceiling))
+    throw new TypeError('a Phase 8 resource policy ceiling must be an object')
+  const keys = Object.keys(ceiling)
+  if (
+    keys.length !== POLICY_LIMITS.length ||
+    keys.some((key) => !Object.hasOwn(PHASE_8_RESOURCE_POLICY_CATALOG, key))
+  )
+    throw new RangeError(
+      'a Phase 8 resource policy ceiling must name every catalogue key exactly'
+    )
+  const result = Object.create(null) as Record<Phase8ResourcePolicyKey, number>
+  for (const entry of POLICY_LIMITS)
+  {
+    const value = (ceiling as Record<string, unknown>)[entry.key]
+    if (!Number.isSafeInteger(value) || (value as number) < entry.defaultValue)
+      throw new RangeError(
+        `Phase 8 resource policy ceiling ${entry.key} must be a safe integer at least the default ${entry.defaultValue}`
+      )
+    result[entry.key] = value as number
+  }
+  return Object.freeze(result)
+}
+
 function assertOverrideRecord(
-  value: unknown
+  value: unknown,
+  ceiling: ResolvedPhase8ResourcePolicy
 ): asserts value is Phase8ResourcePolicyOverrides
 {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
@@ -1048,31 +1075,38 @@ function assertOverrideRecord(
     const typedKey = key as Phase8ResourcePolicyKey
     const override = descriptor.value
     const policyLimit = PHASE_8_RESOURCE_POLICY_CATALOG[typedKey]
-    if (
-      !Number.isSafeInteger(override) ||
-      override < 0 ||
-      override > policyLimit.defaultValue ||
-      override > policyLimit.hardMaximum
-    )
+    const maximum =
+      ceiling === DEFAULT_PHASE_8_RESOURCE_POLICY
+        ? Math.min(policyLimit.defaultValue, policyLimit.hardMaximum)
+        : ceiling[typedKey]
+    if (!Number.isSafeInteger(override) || override < 0 || override > maximum)
     {
       throw new RangeError(
-        `${key} must be a nonnegative safe integer at most the Phase 8 default ${policyLimit.defaultValue} and hard maximum ${policyLimit.hardMaximum}`
+        ceiling === DEFAULT_PHASE_8_RESOURCE_POLICY
+          ? `${key} must be a nonnegative safe integer at most the Phase 8 default ${policyLimit.defaultValue} and hard maximum ${policyLimit.hardMaximum}`
+          : `${key} must be a nonnegative safe integer at most the host profile ceiling ${maximum}`
       )
     }
   }
 }
 
+// overrides only lower; the host-only ceiling (a resource profile's table) replaces the frozen defaults
 export function resolvePhase8ResourcePolicy(
-  overrides: unknown = {}
+  overrides: unknown = {},
+  ceiling?: ResolvedPhase8ResourcePolicy
 ): ResolvedPhase8ResourcePolicy
 {
-  assertOverrideRecord(overrides)
+  const base =
+    ceiling === undefined || ceiling === DEFAULT_PHASE_8_RESOURCE_POLICY
+      ? DEFAULT_PHASE_8_RESOURCE_POLICY
+      : validatedCeiling(ceiling)
+  assertOverrideRecord(overrides, base)
   const result = Object.create(null) as Record<Phase8ResourcePolicyKey, number>
   for (const entry of POLICY_LIMITS)
   {
     result[entry.key] = Object.hasOwn(overrides, entry.key)
       ? overrides[entry.key]!
-      : entry.defaultValue
+      : base[entry.key]
   }
   return Object.freeze(result)
 }

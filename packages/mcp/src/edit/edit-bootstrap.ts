@@ -23,7 +23,6 @@ import {
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import {
-  DEFAULT_PHASE_8_RESOURCE_POLICY,
   GREENFIELD_TEMPLATE_ID_V1,
   GREENFIELD_TEMPLATE_VERSION_V1,
   PINNED_GREENFIELD_TEMPLATE_ARTIFACT_SHA256_V1,
@@ -47,11 +46,16 @@ import {
 } from '@scratch-agent/edit'
 import {
   createEditArtifactStoreHostAdapter,
+  editResourceProfileV1,
   isPathWithinRootV1,
   type EditArtifactStoreHostAdapter,
   type EditProductionPolicyDecoderV1,
 } from '@scratch-agent/eval'
-import { scanStrictJson } from '@scratch-agent/sb3'
+import {
+  RESOURCE_PROFILE_NAMES_V1,
+  scanStrictJson,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 
 import {
@@ -139,10 +143,6 @@ const ACCEPTED_EVIDENCE_PREFIX = 'evidence/'
 const MINIMUM_REGISTRATION_POLICIES = 3
 const MAXIMUM_REGISTRATION_POLICIES = 16
 const EDIT_ARTIFACT_STORE_DIRECTORY = 'edit-artifacts'
-const EDIT_ARTIFACT_STORE_MAX_BYTES =
-  DEFAULT_PHASE_8_RESOURCE_POLICY.editProjectArtifactBytesPerServer
-const EDIT_ARTIFACT_STORE_MAX_ENTRY_BYTES =
-  DEFAULT_PHASE_8_RESOURCE_POLICY.editArtifactBytesPerSession
 const EDIT_ARTIFACT_STORE_MAX_ENTRIES = 100_000
 
 interface BootstrapContractV1
@@ -192,6 +192,8 @@ export interface ProductionEditHostBootstrapDescriptorV1
   readonly evidenceSummaryRelativePath: string
   readonly predecessorManifestRelativePath: string | null
   readonly operatorFixture?: BootstrapOperatorFixtureV1
+  // the one host-config source of the semantic-edit resource profile; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 interface ProtectedBootstrapReadV1
@@ -373,6 +375,7 @@ function parseBootstrapDescriptor(
       ? (value as Record<string, unknown>)
       : null
   const hasFixture = candidate?.operatorFixture !== undefined
+  const hasResourceProfile = candidate?.resourceProfile !== undefined
   const input = exactObject(
     value,
     [
@@ -386,11 +389,19 @@ function parseBootstrapDescriptor(
       'pinnedScratchRuntimeSourceSha256',
       'predecessorManifestRelativePath',
       'principalSha256',
+      ...(hasResourceProfile ? ['resourceProfile'] : []),
       'schemaVersion',
       'secretMaterialRelativePath',
     ],
     'edit host bootstrap'
   )
+  if (
+    hasResourceProfile &&
+    !(RESOURCE_PROFILE_NAMES_V1 as readonly unknown[]).includes(
+      input.resourceProfile
+    )
+  )
+    return refuse('edit host bootstrap resource profile is unknown')
   const behavior = contractDescriptor(
     input.behaviorContract,
     'behavior contract'
@@ -479,6 +490,9 @@ function parseBootstrapDescriptor(
     evidenceSummaryRelativePath,
     ...(hasFixture
       ? { operatorFixture: operatorFixture(input.operatorFixture) }
+      : {}),
+    ...(hasResourceProfile
+      ? { resourceProfile: input.resourceProfile as ResourceProfileNameV1 }
       : {}),
   })
 }
@@ -624,11 +638,16 @@ function registryIdentity(
     EDIT_STATEFUL_RESPONSE_PROJECTOR_VERSION_V1,
     semanticAuthorityId
   )
-  const retentionPolicySha256 = canonicalSha256(DEFAULT_PHASE_8_RESOURCE_POLICY)
+  // the resolved quota table binds an elevated profile into the realm; standard hashes are unchanged
+  const resourceProfile = editResourceProfileV1(descriptor.resourceProfile)
+  const retentionPolicySha256 = canonicalSha256(resourceProfile.resourcePolicy)
   const descriptorAuthoritySha256 =
     productionEditDescriptorAuthoritySha256V1(descriptor)
   return Object.freeze({
     realmSha256: productionEditRealmSha256V1({
+      ...(resourceProfile.name === 'standard'
+        ? {}
+        : { resourceProfile: resourceProfile.name }),
       principalSha256: descriptor.principalSha256,
       manifestSha256,
       authoritativeBuildManifestSha256:
@@ -676,6 +695,7 @@ export function productionEditDescriptorAuthoritySha256V1(
 }
 
 export function productionEditRealmSha256V1(input: {
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly principalSha256: string
   readonly manifestSha256: string
   readonly authoritativeBuildManifestSha256: string
@@ -863,10 +883,11 @@ function createTrustedIntake(
 }
 
 async function reopenEditArtifactStore(
-  storeRoot: string
+  storeRoot: string,
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): Promise<EditArtifactStoreHostAdapter>
 {
-  const quota = editArtifactStoreQuotaV1()
+  const quota = editArtifactStoreQuotaV1(resourceProfile)
   if (!existsSync(storeRoot))
     return createEditArtifactStoreHostAdapter(storeRoot, quota)
   const probe = createEditArtifactStoreHostAdapter(storeRoot, {
@@ -882,11 +903,15 @@ async function reopenEditArtifactStore(
   })
 }
 
-function editArtifactStoreQuotaV1()
+// the frozen store quota is the host profile's phase 8 server & session table
+function editArtifactStoreQuotaV1(
+  resourceProfile: ResourceProfileNameV1 | undefined
+)
 {
+  const policy = editResourceProfileV1(resourceProfile).resourcePolicy
   return {
-    maxBytes: EDIT_ARTIFACT_STORE_MAX_BYTES,
-    maxEntryBytes: EDIT_ARTIFACT_STORE_MAX_ENTRY_BYTES,
+    maxBytes: policy.editProjectArtifactBytesPerServer,
+    maxEntryBytes: policy.editArtifactBytesPerSession,
     maxEntries: EDIT_ARTIFACT_STORE_MAX_ENTRIES,
   }
 }
@@ -894,7 +919,8 @@ function editArtifactStoreQuotaV1()
 function fixtureEvaluationPorts(
   disposition: NonNullable<BootstrapOperatorFixtureV1['evaluationDisposition']>,
   readiness: ReturnType<typeof productionEditRuntimeReadinessPortV1>,
-  availabilityEpoch: number
+  availabilityEpoch: number,
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): EditEvaluationPortsV1
 {
   const unavailable = disposition === 'required-lane-unavailable'
@@ -957,6 +983,7 @@ function fixtureEvaluationPorts(
   return Object.freeze({
     deterministic: new ProductionEditDeterministicEvaluationPortV1({
       decoder,
+      ...(resourceProfile === undefined ? {} : { resourceProfile }),
       availabilityEpoch,
       runnerAvailabilityProbe: {
         runnerAvailabilityV1: () => readiness.runtimeReadinessV1().runners,
@@ -974,11 +1001,17 @@ async function createEvaluationPorts(
   const readiness = productionEditRuntimeReadinessPortV1(probed)
   const disposition = descriptor.operatorFixture?.evaluationDisposition
   return disposition === undefined
-    ? createProductionEditEvaluationPortsV1({ runtimeReadiness: readiness })
+    ? createProductionEditEvaluationPortsV1({
+        runtimeReadiness: readiness,
+        ...(descriptor.resourceProfile === undefined
+          ? {}
+          : { resourceProfile: descriptor.resourceProfile }),
+      })
     : fixtureEvaluationPorts(
         disposition,
         readiness,
-        probed.snapshot.availabilityEpoch
+        probed.snapshot.availabilityEpoch,
+        descriptor.resourceProfile
       )
 }
 
@@ -1334,7 +1367,10 @@ export async function recoverProductionEditAuditPredecessorHandoffV1(input: {
   {
     const artifactStore = createEditArtifactStoreHostAdapter(
       input.artifactStoreRoot,
-      { mode: 'read-only', ...editArtifactStoreQuotaV1() }
+      {
+        mode: 'read-only',
+        ...editArtifactStoreQuotaV1(input.descriptor.resourceProfile),
+      }
     )
     const capability = await artifactStore.capability()
     recoveryStore = createEditArtifactStoreHostAdapter(
@@ -1343,7 +1379,7 @@ export async function recoverProductionEditAuditPredecessorHandoffV1(input: {
         mode: 'recovery',
         expectedStoreId: capability.storeId,
         expectedOwnershipSha256: capability.ownershipSha256,
-        ...editArtifactStoreQuotaV1(),
+        ...editArtifactStoreQuotaV1(input.descriptor.resourceProfile),
       }
     )
     const recoveryCapability = await recoveryStore.capability()
@@ -1356,6 +1392,7 @@ export async function recoverProductionEditAuditPredecessorHandoffV1(input: {
       artifactStore: recoveryStore,
       resourceCatalogue: recoveryCatalogue,
       invocation: input.invocation,
+      resourceProfile: input.descriptor.resourceProfile,
       openPublicationRecoveryPort: (authority) =>
         createEditPublicationRecoveryPortV1({
           outputRoot: input.outputRoot,
@@ -2231,6 +2268,8 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     readonly host: import('../authoring/tools.js').AuthoringToolHostV1
     readonly audit: import('../authoring/audit.js').WorkbenchCallAuditV1
     readonly nativeAdmissionBudget?: import('../transport/native-admission-budget.js').NativeAdmissionBudgetV1
+    // the workbench config's profile; it must match the edit descriptor's
+    readonly resourceProfile?: ResourceProfileNameV1
   }
 ): Promise<RepairMcpServer>
 {
@@ -2274,6 +2313,16 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     return refuse(
       'consumed edit host descriptor differs from prepared authority'
     )
+  const resourceProfile = descriptor.resourceProfile
+  // standalone, the descriptor alone selects the profile
+  if (
+    authoring !== undefined &&
+    (authoring.resourceProfile ?? 'standard') !==
+      (resourceProfile ?? 'standard')
+  )
+    return refuse(
+      'authoring and edit host configurations select different resource profiles'
+    )
   const roots = configureEditMcpProtectedRootsV1({
     inputRoot: requiredEnvironment(environment, 'SCRATCH_AGENT_INPUT_ROOT'),
     assetInputRoot: requiredEnvironment(
@@ -2299,6 +2348,7 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     privateRoot: roots.editPrivate.canonicalRoot,
     manifestRelativePath: descriptor.contractRegistryRelativePath,
     readPort: privateRead,
+    resourceProfile,
   })
   if (
     loaded.manifestSha256 !== expectedRegistrySha256 ||
@@ -2373,13 +2423,17 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     {
       const readOnlyArtifactStore = createEditArtifactStoreHostAdapter(
         artifactStoreRoot,
-        { mode: 'read-only', ...editArtifactStoreQuotaV1() }
+        { mode: 'read-only', ...editArtifactStoreQuotaV1(resourceProfile) }
       )
       const readOnlyCapability = await readOnlyArtifactStore.capability()
-      if (readOnlyCapability.quota.maxBytes !== EDIT_ARTIFACT_STORE_MAX_BYTES)
+      if (
+        readOnlyCapability.quota.maxBytes !==
+        editArtifactStoreQuotaV1(resourceProfile).maxBytes
+      )
         return refuse('edit artifact store quota differs from frozen authority')
       retainedSessionInventory = await inventoryRetainedEditSessionsV1({
         artifactStore: readOnlyArtifactStore,
+        resourceProfile,
       })
       const activeReservations =
         await readOnlyArtifactStore.activeQuotaReservations()
@@ -2399,9 +2453,15 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     inspectedEvidenceDestination
   )
   const evaluationPorts = await createEvaluationPorts(descriptor)
-  const artifactStore = await reopenEditArtifactStore(artifactStoreRoot)
+  const artifactStore = await reopenEditArtifactStore(
+    artifactStoreRoot,
+    resourceProfile
+  )
   const artifactCapability = await artifactStore.capability()
-  if (artifactCapability.quota.maxBytes !== EDIT_ARTIFACT_STORE_MAX_BYTES)
+  if (
+    artifactCapability.quota.maxBytes !==
+    editArtifactStoreQuotaV1(resourceProfile).maxBytes
+  )
     return refuse('edit artifact store quota differs from frozen authority')
   const resourceCatalogue = await createDurableEditArtifactCatalogueWriterV1({
     artifactStore,
@@ -2495,6 +2555,7 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
       artifactResources: artifactResourcesPort(editArtifacts),
       cursorSecret: secrets.paginationCursorSecret,
       retainedSessionInventory: retainedSessionInventory.sessions,
+      resourceProfile,
     })
     recheckRoots(roots)
     return createScratchMcpServer(paths, {

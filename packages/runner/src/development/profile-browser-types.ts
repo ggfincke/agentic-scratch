@@ -15,6 +15,7 @@ import type { Page } from 'playwright'
 import type { Sb3LimitOptions } from '@scratch-agent/sb3'
 import type { RuntimeDescriptorV1 } from '../lineage/runtime-identity.js'
 import type { ObservedRuntimeValueV1 } from '../observation/runtime-observation.js'
+import type { RuntimeObservationCapsV1 } from '../observation/observation.js'
 import type {
   VmStateSnapshot,
   VisualObservation,
@@ -25,6 +26,16 @@ import {
   DEVELOPMENT_INPUT_POLICY_V1,
   DEVELOPMENT_CHRONOLOGY_POLICY_V2,
 } from './input-policy.js'
+
+// large archives may spend the whole scenario budget loading images before the first tick
+export function profileStartupBudgetMsV1(
+  profile?: OpenProfileBrowserEngineOptionsV1['resourceProfile']
+): number | undefined
+{
+  return profile === 'large-project' || profile === 'compact-media'
+    ? 10 * 60_000
+    : undefined
+}
 
 export interface ProfileBrowserLimitsV1
 {
@@ -207,7 +218,10 @@ export interface OpenProfileBrowserEngineOptionsV1
   readonly fixedDateMs?: number
   readonly limits?: Partial<ProfileBrowserLimitsV1>
   // the archive limits the project was admitted under; absent keys keep the defaults
+  readonly resourceProfile?: import('@scratch-agent/sb3').ResourceProfileNameV1
   readonly archiveLimits?: Sb3LimitOptions
+  // host-only snapshot bound, from runtimeObservationCeilingV1; absent keeps the standard one
+  readonly observationCeiling?: RuntimeObservationCapsV1
   readonly signal?: AbortSignal
   readonly onAppliedEvent?: (
     event: ProfileAppliedInputEventV1
@@ -270,6 +284,7 @@ export interface ProjectDebugPageApiV1
     fixedDateMs: number
     limits: ProfileBrowserLimitsV1
     targets: readonly { targetIndex: number; name: string; isStage: boolean }[]
+    observationCeiling: RuntimeObservationCapsV1
   }): Promise<void>
   start(): ProfileRuntimeStatusV1
   pause(): ProfileRuntimeStatusV1

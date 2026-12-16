@@ -1031,8 +1031,8 @@ function boundedOutlineSha256V1(
         .sort()
         .map(canonicalSha256),
       inputs: inputRows,
-      shadow: entry.shadow,
-      topLevel: entry.topLevel,
+      shadow: entry.shadow === true,
+      topLevel: entry.topLevel === true,
       childCount:
         (entry.next ? 1 : 0) +
         inputRows.reduce(

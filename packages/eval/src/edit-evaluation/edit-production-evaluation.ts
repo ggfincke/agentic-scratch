@@ -19,15 +19,16 @@ import {
   scenarioPolicyValueSemanticSha256V1,
   semanticHashV1,
 } from '@scratch-agent/ir/edit'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 import {
   decodeRuntimePngRgbaV1,
   hashObservationPlan,
-  MAX_RUNTIME_OBSERVATION_CAPS,
   RUN_ISSUE_CODES,
   runIdentityBoundBrowserScenario,
   runIdentityBoundScenario,
   validateObservationPlan,
+  validateRuntimeObservationCeilingV1,
   type BrowserTrace,
   type IdentityBoundActionRecordV1,
   type IdentityBoundDriveResultV1,
@@ -57,6 +58,7 @@ import {
   type EditEvaluationRevisionBindingV1,
 } from './edit-evaluation-evidence.js'
 import {
+  editResourceProfileV1,
   reserveEditEvaluationMatrixV1,
   type EditEvaluationLaneV1,
   type EditEvaluationMatrixCellV1,
@@ -483,18 +485,18 @@ function scenariosFromPolicies(
   )
 }
 
-function validateObservationCaps(caps: RuntimeObservationCapsV1): void
+// policy caps stay within the host ceiling, which a request or retained policy never sets
+function validateObservationCaps(
+  caps: RuntimeObservationCapsV1,
+  ceiling: RuntimeObservationCapsV1
+): void
 {
   for (const key of Object.keys(
-    MAX_RUNTIME_OBSERVATION_CAPS
+    ceiling
   ) as (keyof RuntimeObservationCapsV1)[])
   {
     const value = caps[key]
-    if (
-      !Number.isSafeInteger(value) ||
-      value < 1 ||
-      value > MAX_RUNTIME_OBSERVATION_CAPS[key]
-    )
+    if (!Number.isSafeInteger(value) || value < 1 || value > ceiling[key])
       fail(
         'runtime-policy-invalid',
         `runtime observation cap ${key} is outside the frozen safe range`
@@ -504,7 +506,8 @@ function validateObservationCaps(caps: RuntimeObservationCapsV1): void
 
 function runtimeCellPolicies(
   decoded: EditDecodedRuntimePolicyV1,
-  cells: readonly EditEvaluationMatrixCellV1[]
+  cells: readonly EditEvaluationMatrixCellV1[],
+  ceiling: RuntimeObservationCapsV1
 ): ReadonlyMap<string, EditDecodedRuntimeCellPolicyV1>
 {
   const result = new Map<string, EditDecodedRuntimeCellPolicyV1>()
@@ -536,7 +539,7 @@ function runtimeCellPolicies(
         'runtime-policy-invalid',
         `runtime policy ${policy.lane}/${policy.scenarioId} has an invalid observation plan`
       )
-    validateObservationCaps(policy.observationCaps)
+    validateObservationCaps(policy.observationCaps, ceiling)
     result.set(
       key,
       Object.freeze({
@@ -790,6 +793,24 @@ export interface EditProductionEvaluationOptionsV1
 {
   readonly decoder?: EditProductionPolicyDecoderV1
   readonly evidenceSink?: EditProductionEvidenceSinkV1
+  // host-only, from runtimeObservationCeilingV1 on resolved edit limits; absent keeps the standard ceiling
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // host-only profile for preflight admission, the matrix quota & (absent an explicit one) the ceiling
+  readonly resourceProfile?: ResourceProfileNameV1
+}
+
+// an explicit host ceiling wins, then the host profile's, & standard without either
+function hostObservationCeiling(input: {
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  readonly resourceProfile?: ResourceProfileNameV1
+}): RuntimeObservationCapsV1
+{
+  return validateRuntimeObservationCeilingV1(
+    input.observationCeiling ??
+      (input.resourceProfile === undefined
+        ? undefined
+        : editResourceProfileV1(input.resourceProfile).observationCeiling)
+  )
 }
 
 function boundedCellCaps(
@@ -883,6 +904,7 @@ async function executeCell(input: {
   readonly policy: EditDecodedRuntimeCellPolicyV1
   readonly matrixSha256: string
   readonly carriedAttemptTraceBytes: number
+  readonly observationCeiling: RuntimeObservationCapsV1
   readonly evidenceSink?: EditProductionEvidenceSinkV1
 }): Promise<ExecutedCellV1>
 {
@@ -894,6 +916,7 @@ async function executeCell(input: {
   const runtimeObservation = {
     caps: boundedCellCaps(input.policy, input.cell),
     carriedAttemptTraceBytes: input.carriedAttemptTraceBytes,
+    ceiling: input.observationCeiling,
   }
   let trace: VmTrace | BrowserTrace
   let drive: IdentityBoundDriveResultV1 | null
@@ -2134,6 +2157,10 @@ export async function rederiveEditProductionDeterministicV1(input: {
     readonly EditProductionReplayMediaV1[]
   >
   readonly externalRequests: readonly EditProductionExternalRequestV1[]
+  // the same host ceiling the evaluation ran under; absent keeps the standard one
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // the same host profile the evaluation ran under; absent keeps the standard one
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<EditProductionDeterministicRederivationV1>
 {
   const request = input.request
@@ -2148,6 +2175,7 @@ export async function rederiveEditProductionDeterministicV1(input: {
     })),
     artifactSides: ['baseline', 'candidate'],
     limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: input.resourceProfile,
   })
   if (
     reservation.status === 'refused' ||
@@ -2165,8 +2193,12 @@ export async function rederiveEditProductionDeterministicV1(input: {
       'retained deterministic authority has an incomplete matrix'
     )
   const [baselinePreflight, candidatePreflight] = await Promise.all([
-    inspectSemanticEditArtifact(request.baselineBytes),
-    inspectSemanticEditArtifact(request.candidateBytes),
+    inspectSemanticEditArtifact(request.baselineBytes, {
+      resourceProfile: input.resourceProfile,
+    }),
+    inspectSemanticEditArtifact(request.candidateBytes, {
+      resourceProfile: input.resourceProfile,
+    }),
   ])
   if (
     !sameValue(
@@ -2258,7 +2290,11 @@ export async function rederiveEditProductionDeterministicV1(input: {
     traces.set(key, projection)
   }
   if (input.authority.runtimePolicy.status === 'decoded')
-    runtimeCellPolicies(input.authority.runtimePolicy.value, reservation.cells)
+    runtimeCellPolicies(
+      input.authority.runtimePolicy.value,
+      reservation.cells,
+      hostObservationCeiling(input)
+    )
   if (
     input.authority.lensPolicies.length !==
       request.plan.plan.preservationLenses.length ||
@@ -2736,6 +2772,10 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
   readonly request: EditProductionEvaluationRequestV1
   readonly result: Omit<EditProductionEvaluationResultV1, 'evidencePayloads'>
   readonly evidencePayloads: readonly EditProductionEvidencePayloadV1[]
+  // the same host ceiling the evaluation ran under; absent keeps the standard one
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // the same host profile the evaluation ran under; absent keeps the standard one
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<void>
 {
   const { request, result } = input
@@ -3044,6 +3084,7 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
     })),
     artifactSides: ['baseline', 'candidate'],
     limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: input.resourceProfile,
   })
   if (reservation.status === 'refused')
     fail(
@@ -3074,6 +3115,8 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
     traceProjections: traces,
     mediaByCell,
     externalRequests,
+    observationCeiling: input.observationCeiling,
+    resourceProfile: input.resourceProfile,
   })
   const summaryFields = [
     'identity',
@@ -3106,6 +3149,7 @@ export async function evaluateEditProductionV1(
   options: EditProductionEvaluationOptionsV1 = {}
 ): Promise<EditProductionEvaluationResultV1>
 {
+  const observationCeiling = hostObservationCeiling(options)
   const revisionBinding: EditEvaluationRevisionBindingV1 = {
     revision: request.revision,
     historySha256: request.historySha256,
@@ -3142,6 +3186,7 @@ export async function evaluateEditProductionV1(
     })),
     artifactSides: ['baseline', 'candidate'],
     limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: options.resourceProfile,
   })
   if (reservation.status === 'refused')
     fail(
@@ -3180,10 +3225,12 @@ export async function evaluateEditProductionV1(
       `the complete matrix reserves ${reservedEvidenceEntries} certificate evidence rows but the V1 limit is ${MAX_CERTIFICATE_EVIDENCE_ENTRIES_V1}`
     )
   const baselinePreflight = await inspectSemanticEditArtifact(
-    request.baselineBytes
+    request.baselineBytes,
+    { resourceProfile: options.resourceProfile }
   )
   const candidatePreflight = await inspectSemanticEditArtifact(
-    request.candidateBytes
+    request.candidateBytes,
+    { resourceProfile: options.resourceProfile }
   )
   const requestedSemanticSourceIdentity =
     request.semanticSourceIdentity ?? baselinePreflight.semanticSourceIdentity
@@ -3223,7 +3270,11 @@ export async function evaluateEditProductionV1(
   let cellPolicies: ReadonlyMap<string, EditDecodedRuntimeCellPolicyV1> =
     new Map()
   if (decoded !== null)
-    cellPolicies = runtimeCellPolicies(decoded, reservation.cells)
+    cellPolicies = runtimeCellPolicies(
+      decoded,
+      reservation.cells,
+      observationCeiling
+    )
   const preflightAvailable = baselinePreflight.ok && candidatePreflight.ok
   let baselineArtifact: EditRuntimeArtifactBindingV1 | null = null
   let candidateArtifact: EditRuntimeArtifactBindingV1 | null = null
@@ -3244,9 +3295,7 @@ export async function evaluateEditProductionV1(
     }
     catch (error)
     {
-      limitations.push(
-        `runtime binding refused: ${unknownErrorMessage(error)}`
-      )
+      limitations.push(`runtime binding refused: ${unknownErrorMessage(error)}`)
     }
   }
   const lowered = new Map<string, LoweredSideV1>()
@@ -3345,6 +3394,7 @@ export async function evaluateEditProductionV1(
       policy,
       matrixSha256: reservation.matrixSha256,
       carriedAttemptTraceBytes,
+      observationCeiling,
       evidenceSink: options.evidenceSink,
     })
     outcomes.set(key, executed)
@@ -3645,6 +3695,8 @@ export async function evaluateEditProductionV1(
     traceProjections: retainedTraceProjections,
     mediaByCell: replayMediaByCell,
     externalRequests,
+    observationCeiling,
+    resourceProfile: options.resourceProfile,
   })
   if (
     !sameValue(rederived.identity, runtimeIdentity(executedCells)) ||

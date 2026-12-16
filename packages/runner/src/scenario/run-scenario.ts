@@ -43,10 +43,12 @@ import type {
 import type { RuntimeLineageManifestV1 } from '../lineage/runtime-lineage.js'
 import { buildRuntimeIdentityFacetV1 } from '../lineage/runtime-lineage-vm.js'
 import {
+  clampRuntimeObservationCaps,
   createRuntimeObservationBudget,
   defaultObservationPlan,
   observationTicks,
   validateObservationPlan,
+  validateRuntimeObservationCeilingV1,
   type CloneCountSampleV1,
   type ObservationPlanV1,
   type RuntimeObservationBudgetV1,
@@ -647,7 +649,12 @@ async function runScenarioScoped(
       opts.runtimeObservation === undefined
         ? undefined
         : createRuntimeObservationBudget(
-            opts.runtimeObservation.caps,
+            clampRuntimeObservationCaps(
+              opts.runtimeObservation.caps,
+              validateRuntimeObservationCeilingV1(
+                opts.runtimeObservation.ceiling
+              )
+            ),
             opts.runtimeObservation.carriedAttemptTraceBytes ?? 0
           )
     )

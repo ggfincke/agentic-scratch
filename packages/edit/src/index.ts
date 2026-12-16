@@ -974,6 +974,7 @@ export function createEditSessionRegistryV1(
 
 interface ReplayEditSessionOptionsV1
 {
+  readonly resourceProfile?: import('@scratch-agent/sb3').ResourceProfileNameV1
   readonly artifactStore: EditArtifactStorePort
   readonly sessionKey: string
   readonly boundChangeContract: BoundChangeContractV1

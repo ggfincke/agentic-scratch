@@ -47,6 +47,12 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
       ...(options.evidenceSink === undefined
         ? {}
         : { evidenceSink: options.evidenceSink }),
+      ...(options.observationCeiling === undefined
+        ? {}
+        : { observationCeiling: options.observationCeiling }),
+      ...(options.resourceProfile === undefined
+        ? {}
+        : { resourceProfile: options.resourceProfile }),
     }
     this.#runnerAvailabilityProbe = options.runnerAvailabilityProbe ?? null
     this.#availabilityEpoch = options.availabilityEpoch ?? 0

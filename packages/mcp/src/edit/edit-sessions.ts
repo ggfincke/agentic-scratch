@@ -36,6 +36,7 @@ import {
   type HostInvocationContextV1,
   type RetainedEditBeginOutcomeAuthorityV1,
 } from '@scratch-agent/edit'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 
 import {
   DirectEditToolHostV1,
@@ -260,6 +261,8 @@ export interface EditTransportRegistryOptionsV1
   readonly entropy?: EditEntropyPort
   readonly cursorSecret?: Uint8Array
   readonly retainedSessionInventory?: readonly RetainedEditSessionEvidenceV1[]
+  // host-only, from the pinned host config; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 export interface EditTransportSessionEvidenceV1
@@ -493,6 +496,7 @@ export class EditTransportRegistryV1
   readonly #trustedIntake: EditTrustedIntakePortV1
   readonly #origins = new Map<string, string>()
   readonly #predecessorSessions: readonly RetainedEditSessionEvidenceV1[]
+  readonly #resourceProfile: ResourceProfileNameV1 | undefined
 
   private constructor(
     options: EditTransportRegistryOptionsV1,
@@ -505,6 +509,7 @@ export class EditTransportRegistryV1
     this.#principalSha256 = options.principalSha256
     this.#trustedIntake = options.trustedIntake
     this.#predecessorSessions = predecessorSessions
+    this.#resourceProfile = options.resourceProfile
     this.cursors = new EditPaginationCursorAuthorityV1(options.cursorSecret)
     this.#kernel = createEditSessionRegistryV1({
       semanticAuthorityId: this.semanticAuthorityId,
@@ -517,6 +522,7 @@ export class EditTransportRegistryV1
       evaluationPorts: options.evaluationPorts,
       publicationPort: options.publicationPort,
       resourceCatalogue: options.resourceCatalogue,
+      resourceProfile: options.resourceProfile,
     })
     this.#host = new DirectEditToolHostV1({
       semanticAuthorityId: this.semanticAuthorityId,
@@ -547,6 +553,7 @@ export class EditTransportRegistryV1
     {
       inventory = await inventoryRetainedEditSessionsV1({
         artifactStore: options.artifactStore,
+        resourceProfile: options.resourceProfile,
       })
     }
     catch (error)
@@ -600,12 +607,22 @@ export class EditTransportRegistryV1
               'mcp.edit-source-changed',
               'leased source digest differs from capability discovery input'
             )
-          return discoverEditCapabilityFactsV1(lease.bytes, this.#identity)
+          return discoverEditCapabilityFactsV1(
+            lease.bytes,
+            this.#identity,
+            undefined,
+            this.#resourceProfile
+          )
         }
       )
     }
     const template = await this.#trustedIntake.capabilityTemplateSource()
-    return discoverEditCapabilityFactsV1(template.bytes, this.#identity)
+    return discoverEditCapabilityFactsV1(
+      template.bytes,
+      this.#identity,
+      undefined,
+      this.#resourceProfile
+    )
   }
 
   callEditTool(

@@ -6,6 +6,7 @@ import {
   aggregatePreservationV1,
   aggregateRequiredChangeV1,
   editEvidenceContentCollectionV1,
+  editResourceProfileV1,
   inspectSemanticEditArtifact,
   reserveEditEvaluationMatrixV1,
   validateEditProductionEvaluationExecutionV1,
@@ -84,6 +85,7 @@ import {
   type SemanticLineageSnapshot,
   type StandaloneMediaRefV1,
 } from '@scratch-agent/ir/edit'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
 import {
@@ -126,9 +128,7 @@ import {
   exactRevisionFromHeadV1,
   sameHeadV1,
 } from '../support/canonical.js'
-import {
-  containsRetainedHandleReferenceV1 as containsRetainedHandleRef,
-} from '../support/internal-values.js'
+import { containsRetainedHandleReferenceV1 as containsRetainedHandleRef } from '../support/internal-values.js'
 import {
   editRestoreOccurrenceIdV1,
   singleOperationProjectDeltaAttributionV1,
@@ -369,6 +369,9 @@ export interface EditSessionRegistryOptionsV1
   // absent means export reports publicationUnavailable; the kernel never opens a
   // filesystem path itself
   publicationPort?: EditPublicationPort
+  // host-only resource profile for admission, evaluation & session quotas; never
+  // read from a request, contract or retained evidence. absent is standard
+  resourceProfile?: ResourceProfileNameV1
 }
 
 export interface EditBeginDomainResultV1
@@ -1170,10 +1173,22 @@ type EditPendingSameHeadTransitionV1 =
     }
 
 function mergePolicy(
-  overrides: Partial<EditKernelPolicyV1> | undefined
+  overrides: Partial<EditKernelPolicyV1> | undefined,
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): EditKernelPolicyV1
 {
-  const policy = { ...DEFAULT_EDIT_KERNEL_POLICY_V1, ...overrides }
+  // a host profile raises only the session artifact budget; overrides still only lower
+  const profileArtifactBytes =
+    editResourceProfileV1(resourceProfile).resourcePolicy
+      .editArtifactBytesPerSession
+  const defaults: EditKernelPolicyV1 = {
+    ...DEFAULT_EDIT_KERNEL_POLICY_V1,
+    artifactByteLimit: Math.max(
+      DEFAULT_EDIT_KERNEL_POLICY_V1.artifactByteLimit,
+      profileArtifactBytes
+    ),
+  }
+  const policy = { ...defaults, ...overrides }
   const hardMaximums: EditKernelPolicyV1 = {
     activeSessionLimit: 8,
     acceptedRevisionLimit: 32,
@@ -1182,7 +1197,7 @@ function mergePolicy(
     retainedPreviewLimit: 16,
     checkpointLimit: 64,
     evaluationRunLimit: 32,
-    artifactByteLimit: 2 * 1024 * 1024 * 1024,
+    artifactByteLimit: Math.max(2 * 1024 * 1024 * 1024, profileArtifactBytes),
     idleLeaseMs: 60 * 60 * 1000,
     absoluteLeaseMs: 4 * 60 * 60 * 1000,
     restoreEnvelopeCount: 1,
@@ -1193,7 +1208,7 @@ function mergePolicy(
     if (
       !Number.isSafeInteger(value) ||
       value < 1 ||
-      value > DEFAULT_EDIT_KERNEL_POLICY_V1[key] ||
+      value > defaults[key] ||
       value > hardMaximums[key]
     )
       throw new TypeError(
@@ -1612,7 +1627,8 @@ function capabilityAssessment(
   semanticAuthorityId: EditSemanticAuthorityIdV1 = 'a0-v1'
 ): MediaTargetCapabilityProfileInputV1
 {
-  const descriptors = resolveEditSemanticAuthorityV1(semanticAuthorityId).descriptors
+  const descriptors =
+    resolveEditSemanticAuthorityV1(semanticAuthorityId).descriptors
   const admission = preflight.admission!
   const index = preflight.referenceIndex!
   const targetCapability = assessTargetOperationCapabilitiesV1(
@@ -1645,9 +1661,9 @@ function capabilityAssessment(
             comment.attachedBlock?.blockId
     )
   const authoredOpcodes = new Set<string>(
-    descriptors.filter(
-      (descriptor) => descriptor.availability === 'supported'
-    ).map((descriptor) => descriptor.opcode)
+    descriptors
+      .filter((descriptor) => descriptor.availability === 'supported')
+      .map((descriptor) => descriptor.opcode)
   )
   const scriptAvailable =
     preflight.project!.json.targets.some((target) =>
@@ -1717,7 +1733,10 @@ function capabilityAssessment(
           (block) => block.opcode !== null && !authoredOpcodes.has(block.opcode)
         )
         .map((block) => ({ ref: block.ref, opcode: block.opcode })),
-      unknownNameSemantics: unknownNameSemanticsForAuthorityV2(admission.project, semanticAuthorityId),
+      unknownNameSemantics: unknownNameSemanticsForAuthorityV2(
+        admission.project,
+        semanticAuthorityId
+      ),
     }),
     unsupportedMediaSha256: editCanonicalSha256V1(admission.media),
     unknownReferenceSurfacesSha256: editCanonicalSha256V1({
@@ -1782,10 +1801,13 @@ function capabilityAssessment(
 export async function discoverEditCapabilityFactsV1(
   bytes: Uint8Array,
   identity: EditSessionRegistryIdentityV1,
-  semanticAuthorityId: EditSemanticAuthorityIdV1 = 'a0-v1'
+  semanticAuthorityId: EditSemanticAuthorityIdV1 = 'a0-v1',
+  resourceProfile?: ResourceProfileNameV1
 ): Promise<EditRetainedCapabilityFactsV1>
 {
-  const preflight = await inspectSemanticEditArtifact(bytes)
+  const preflight = await inspectSemanticEditArtifact(bytes, {
+    resourceProfile,
+  })
   if (
     !preflight.ok ||
     !preflight.project ||
@@ -1856,7 +1878,9 @@ export async function discoverEditCapabilityFactsV1(
       Object.fromEntries(
         Object.values(PHASE_8_EDIT_LIMIT_AUTHORITY_V1).map((limit) => [
           limit.editLimitKey,
-          limit.defaultValue,
+          editResourceProfileV1(resourceProfile).resourcePolicy[
+            limit.resourcePolicyKey
+          ],
         ])
       ) as Record<EditLimitKeyV1, number>
     ),
@@ -2442,6 +2466,7 @@ export class EditSessionV1
   #evaluationSequence = 0
   readonly #publicationPort: EditPublicationPort | null
   readonly #sourceRecheck: (() => Promise<EditSourceIntakeRecheckV1>) | null
+  readonly #resourceProfile: ResourceProfileNameV1 | undefined
   #exportSequence = 0
   #exportState: 'unavailable' | 'available' | 'exported' = 'unavailable'
   #pendingSameHeadTransition: EditPendingSameHeadTransitionV1 | null = null
@@ -2480,9 +2505,11 @@ export class EditSessionV1
     evaluationPorts?: EditEvaluationPortsV1
     publicationPort?: EditPublicationPort
     sourceRecheck?: () => Promise<EditSourceIntakeRecheckV1>
+    resourceProfile?: ResourceProfileNameV1
   })
   {
     assertExternalEvidenceDeadlineV1(input.evaluationPorts)
+    this.#resourceProfile = input.resourceProfile
     this.#resourceCatalogue = input.resourceCatalogue ?? null
     this.#evaluationPorts = input.evaluationPorts ?? null
     this.#publicationPort = input.publicationPort ?? null
@@ -2528,6 +2555,9 @@ export class EditSessionV1
         input.handleSecret,
         input.manifest.sessionId
       ),
+      ...(input.resourceProfile === undefined
+        ? {}
+        : { limits: editResourceProfileV1(input.resourceProfile).editLimits }),
     })
   }
 
@@ -3342,6 +3372,7 @@ export class EditSessionV1
         .semanticContract as EditSemanticChangeContractV1,
       resourceLimits: structuredClone(this.#manifest.transactionResourceLimits),
       canonicalTransaction,
+      resourceProfile: this.#resourceProfile,
       resolveAdmittedAsset: this.#assets.resolver(),
       verifyHandle: (request) =>
         verifyEditHandleV1(
@@ -4477,7 +4508,9 @@ export class EditSessionV1
     if (preparedMatches) project = preparedCurrent.project
     else
     {
-      const preflight = await inspectSemanticEditArtifact(verified.bytes)
+      const preflight = await inspectSemanticEditArtifact(verified.bytes, {
+        resourceProfile: this.#resourceProfile,
+      })
       if (!preflight.ok || !preflight.project)
         throw new EditSessionErrorV1(
           'edit.internal_invariant',
@@ -4973,7 +5006,9 @@ export class EditSessionV1
     const current = this.#revisions.at(-1)!
     const handleEpoch = this.#handleEpoch
     const verified = await this.#readVerifiedRevisionBytes(current)
-    const preflight = await inspectSemanticEditArtifact(verified.bytes)
+    const preflight = await inspectSemanticEditArtifact(verified.bytes, {
+      resourceProfile: this.#resourceProfile,
+    })
     if (!preflight.ok || !preflight.project)
       throw new EditSessionErrorV1(
         'edit.internal_invariant',
@@ -5068,8 +5103,10 @@ export class EditSessionV1
       )
     ) as SemanticEditCapabilityProfileEnvelopeV1
     if (!editCapabilityAuthorityMatchesV1(profile, this.#manifest))
-      throw new EditSessionErrorV1('edit.stale_capability_profile',
-        'retained capability profile differs from its semantic authority')
+      throw new EditSessionErrorV1(
+        'edit.stale_capability_profile',
+        'retained capability profile differs from its semantic authority'
+      )
     const revision = this.#revisions.at(-1)!
     const head = structuredClone(revision.head)
     const snapshot = structuredClone(
@@ -5344,8 +5381,8 @@ export class EditSessionV1
       case 'attempts':
         items = [...this.#idempotency.values()].map((entry) => ({
           attempt: entry.attempt,
-          result: entry.result,
-          refusal: entry.refusal,
+          ...(entry.result === undefined ? {} : { result: entry.result }),
+          ...(entry.refusal === undefined ? {} : { refusal: entry.refusal }),
         }))
         break
       case 'previews':
@@ -5369,7 +5406,10 @@ export class EditSessionV1
       case 'exports':
         items = [...this.#idempotency.values()]
           .filter((entry) => entry.attempt.toolName === 'edit_export')
-          .map((entry) => ({ attempt: entry.attempt, result: entry.result }))
+          .map((entry) => ({
+            attempt: entry.attempt,
+            ...(entry.result === undefined ? {} : { result: entry.result }),
+          }))
         break
       case 'operationResults':
         items = [
@@ -7547,6 +7587,7 @@ export class EditSessionV1
           }),
           artifactSides: ['baseline', 'candidate'],
           limitOverrides: { ...plan.resourceLimitOverrides },
+          resourceProfile: this.#resourceProfile,
         })
         if (matrix.status === 'refused')
           throw new EditSessionErrorV1(
@@ -7763,6 +7804,7 @@ export class EditSessionV1
           },
           result: execution.result,
           evidencePayloads: execution.evidencePayloads,
+          resourceProfile: this.#resourceProfile,
         })
         const deterministic = execution.result
         await this.#retainEvaluationEvidencePayloads(
@@ -8648,7 +8690,9 @@ export class EditSessionV1
     bytes: Uint8Array
   ): Promise<EditExportReopenEvidenceV1>
   {
-    const preflight = await inspectSemanticEditArtifact(bytes)
+    const preflight = await inspectSemanticEditArtifact(bytes, {
+      resourceProfile: this.#resourceProfile,
+    })
     if (
       !preflight.ok ||
       !preflight.admission ||
@@ -10172,6 +10216,7 @@ export class EditSessionRegistryV1
   readonly #transactionExecutor: EditTransactionExecutorV1
   readonly #evaluationPorts: EditEvaluationPortsV1 | undefined
   readonly #publicationPort: EditPublicationPort | undefined
+  readonly #resourceProfile: ResourceProfileNameV1 | undefined
   readonly #sessions = new Map<string, EditSessionV1>()
   readonly #beginIdempotency = new Map<
     string,
@@ -10219,7 +10264,12 @@ export class EditSessionRegistryV1
     this.#handleSecret = new Uint8Array(options.handleSecret)
     if (this.#handleSecret.byteLength < 32)
       throw new TypeError('edit handle secret must contain at least 256 bits')
-    this.#policy = mergePolicy(options.policy)
+    // resolving the name up front refuses an unknown profile at construction
+    this.#resourceProfile =
+      options.resourceProfile === undefined
+        ? undefined
+        : editResourceProfileV1(options.resourceProfile).name
+    this.#policy = mergePolicy(options.policy, options.resourceProfile)
     this.#transactionExecutor = transactionExecutor
     this.#evaluationPorts = options.evaluationPorts
     this.#publicationPort = options.publicationPort
@@ -11056,7 +11106,9 @@ export class EditSessionRegistryV1
         'edit.source_identity_mismatch',
         'source provenance recheck did not reproduce exact bytes'
       )
-    const preflight = await inspectSemanticEditArtifact(intake.bytes)
+    const preflight = await inspectSemanticEditArtifact(intake.bytes, {
+      resourceProfile: this.#resourceProfile,
+    })
     if (
       !preflight.ok ||
       !preflight.project ||
@@ -11625,6 +11677,7 @@ export class EditSessionRegistryV1
         handleSecret: this.#handleSecret,
         policy: this.#policy,
         transactionExecutor: this.#transactionExecutor,
+        resourceProfile: this.#resourceProfile,
         sourceBytes: intake.bytes,
         contract: bound,
         identity: this.#identity,
@@ -11693,6 +11746,7 @@ export class EditSessionRegistryV1
             handleSecret: this.#handleSecret,
             policy: this.#policy,
             transactionExecutor: this.#transactionExecutor,
+            resourceProfile: this.#resourceProfile,
             sourceBytes: intake.bytes,
             contract: bound,
             identity: this.#identity,
@@ -11740,6 +11794,7 @@ export class EditSessionRegistryV1
             handleSecret: this.#handleSecret,
             policy: this.#policy,
             transactionExecutor: this.#transactionExecutor,
+            resourceProfile: this.#resourceProfile,
             sourceBytes: intake.bytes,
             contract: bound,
             identity: this.#identity,

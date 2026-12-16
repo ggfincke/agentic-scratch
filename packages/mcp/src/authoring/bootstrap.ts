@@ -29,6 +29,7 @@ export async function createAuthoringMcpServerFromEnvironmentV1(
   const { configuration } = await readAuthoringHostConfigurationV1(path, sha256)
   const service = await createAuthoringWorkspaceServiceV1({
     permissions: configuration.permissions,
+    resourceProfile: configuration.resourceProfile,
   })
   const audit = await WorkbenchCallAuditV1.create(
     configuration.permissions.evidenceRoot,
@@ -39,6 +40,7 @@ export async function createAuthoringMcpServerFromEnvironmentV1(
   )
   return createProductionEditMcpServerFromEnvironmentV1(environment, {
     host: createAuthoringToolHostV1(service),
+    resourceProfile: configuration.resourceProfile,
     audit,
     nativeAdmissionBudget,
   })

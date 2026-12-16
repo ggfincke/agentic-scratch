@@ -61,8 +61,15 @@ export function emitProjectScratchblocks(project: ProjectJson): {
   return {
     targets: project.targets.map((target) =>
     {
+      // compact projects omit empty maps that parse-sb3-blocks enumerates
+      const blocks = Object.fromEntries(
+        Object.entries(target.blocks).map(([id, block]) => [
+          id,
+          Array.isArray(block) ? block : { fields: {}, inputs: {}, ...block },
+        ])
+      )
       const scripts = topLevelScriptIds(target).map((id) =>
-        toScratchblocks(id, target.blocks)
+        toScratchblocks(id, blocks)
       )
       return { name: target.name, scripts }
     }),

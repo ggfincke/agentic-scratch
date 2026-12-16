@@ -1,6 +1,10 @@
 // scripts/authoring/cli.ts
 // run retained authoring stages through the shared operator-scoped service, one per process or a session of them
 
+import {
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { clearTimeout, setTimeout } from 'node:timers'
@@ -109,6 +113,12 @@ async function connect(
   )
   const service = await createAuthoringWorkspaceServiceV1({
     permissions: configuration.permissions,
+    // only the process owner can opt in, independently of workspace contents
+    resourceProfile: resourceProfileV1(
+      configuration.resourceProfile ??
+        (process.env.SCRATCH_AGENT_RESOURCE_PROFILE as
+          ResourceProfileNameV1 | undefined)
+    ).name,
   })
   const host = createAuthoringToolHostV1(service)
   own(host)

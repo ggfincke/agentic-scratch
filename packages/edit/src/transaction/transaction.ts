@@ -21,6 +21,7 @@ import type {
   EditKernelTransactionResultV1,
 } from '../contracts/kernel-types.js'
 import type { EditSemanticAuthorityBindingV1 } from '../authority/semantic-authority.js'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 
 export interface EditTransactionInputV1 extends EditSemanticAuthorityBindingV1
 {
@@ -41,6 +42,8 @@ export interface EditTransactionInputV1 extends EditSemanticAuthorityBindingV1
   // media add/replace needs the retained bytes behind an admitted asset token;
   // the session owns the store, so the transaction only borrows a lookup
   resolveAdmittedAsset?: AdmittedEditAssetResolverV1
+  // the host profile the session admits under; absent is standard
+  resourceProfile?: ResourceProfileNameV1
 }
 
 interface EditHandleVerificationRequestV1

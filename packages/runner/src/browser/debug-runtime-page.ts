@@ -18,7 +18,8 @@ import { readSnapshot, readBoundedSnapshot } from '../observation/snapshot.js'
 import {
   createRuntimeObservationBudget,
   DEFAULT_RUNTIME_OBSERVATION_CAPS,
-  MAX_RUNTIME_OBSERVATION_CAPS,
+  validateRuntimeObservationCeilingV1,
+  type RuntimeObservationCapsV1,
 } from '../observation/observation.js'
 import type { ScratchVm, ScratchTarget } from '../vm/vm-api.js'
 import { readVisual, type PageRenderer } from './visual.js'
@@ -108,6 +109,8 @@ export function installProjectDebugPageV1(host: ProjectDebugPageHostV1): void
   let profile: RuntimeExecutionProfileV1 | null = null
   let inputMode: 'agent' | 'human' = 'agent'
   let limits: Required<ProfileBrowserLimitsV1>
+  let observationCeiling: RuntimeObservationCapsV1 =
+    validateRuntimeObservationCeilingV1()
   let determinism: Determinism | null = null
   let status: ProfileRuntimeStatusV1['status'] = 'ready'
   let issue: string | null = null
@@ -637,6 +640,9 @@ export function installProjectDebugPageV1(host: ProjectDebugPageHostV1): void
           DEVELOPMENT_INPUT_POLICY_V2.maxReleaseEvents,
       }
       authoredTargets = options.targets
+      observationCeiling = validateRuntimeObservationCeilingV1(
+        options.observationCeiling
+      )
       host.stopNative()
       host.configureClock(profile.tickRate)
       for (let index = 0; index < 3; index++)
@@ -949,18 +955,17 @@ export function installProjectDebugPageV1(host: ProjectDebugPageHostV1): void
     {
       if (!prepared) throw new Error('debug runtime is not prepared')
       boundedText(label, 'snapshot label')
-      // admitted projects may hold up to the hard runtime scalar, list item &
-      // declaration ceilings, & their tagged list data up to the hard snapshot
+      // admitted projects may hold up to the host's runtime scalar, list item &
+      // declaration ceilings, & their tagged list data up to its snapshot
       // byte ceiling
       readBoundedSnapshot(
         runtime,
         createRuntimeObservationBudget({
           ...DEFAULT_RUNTIME_OBSERVATION_CAPS,
-          listItemsPerList: MAX_RUNTIME_OBSERVATION_CAPS.listItemsPerList,
-          recordsPerCell: MAX_RUNTIME_OBSERVATION_CAPS.recordsPerCell,
-          scalarSlotsPerSnapshot:
-            MAX_RUNTIME_OBSERVATION_CAPS.scalarSlotsPerSnapshot,
-          snapshotBytes: MAX_RUNTIME_OBSERVATION_CAPS.snapshotBytes,
+          listItemsPerList: observationCeiling.listItemsPerList,
+          recordsPerCell: observationCeiling.recordsPerCell,
+          scalarSlotsPerSnapshot: observationCeiling.scalarSlotsPerSnapshot,
+          snapshotBytes: observationCeiling.snapshotBytes,
         }),
         tick,
         label
@@ -975,7 +980,7 @@ export function installProjectDebugPageV1(host: ProjectDebugPageHostV1): void
       // * profile-scenario bounds the trace total that these snapshots add up to
       if (
         new TextEncoder().encode(checked).byteLength >
-        MAX_RUNTIME_OBSERVATION_CAPS.snapshotBytes
+        observationCeiling.snapshotBytes
       )
         throw new Error('raw snapshot exceeds its byte bound')
       return value

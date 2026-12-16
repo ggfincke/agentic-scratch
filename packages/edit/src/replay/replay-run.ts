@@ -9,18 +9,23 @@ import {
   isPathWithinRootV1,
 } from '@scratch-agent/eval'
 
-import { replayEditSessionV1 } from '../index.js'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
+
 import type {
   BoundChangeContractV1,
   EditArtifactEntryV1,
   EditArtifactStorePort,
   ReplayEditSessionResultV1,
 } from '../index.js'
+import { ProductionTransactionExecutorV1 } from '../transaction/production-transaction.js'
+import { verifyEditSessionReplayV1 } from './replay.js'
 
 interface SemanticEditReplayOptionsV1
 {
   readonly runRoot: string
   readonly outRoot?: string
+  // the host profile the run's sessions ran under; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 interface SemanticEditReplaySessionV1
@@ -354,10 +359,12 @@ export async function replaySemanticEditRunV1(
         `sessions/${sessionKey}/authority/bound-change-contract.json`
       )
     )
-    const result = await replayEditSessionV1({
+    const result: ReplayEditSessionResultV1 = await verifyEditSessionReplayV1({
       artifactStore: guarded,
       sessionKey,
       boundChangeContract,
+      transactionExecutor: new ProductionTransactionExecutorV1(),
+      resourceProfile: options.resourceProfile,
     })
     const identities = await retainedIdentitySetsV1(guarded, sessionKey)
     sessions.push({

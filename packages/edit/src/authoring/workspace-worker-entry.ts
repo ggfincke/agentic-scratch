@@ -132,6 +132,7 @@ async function run(data: WorkspaceWorkerDataV1)
   const request = data.request
   if (request.kind === 'prepare') return prepare(request.input)
   const limits = {
+    resourceProfile: request.input.resourceProfile,
     limits: request.archiveLimits,
     editLimits: request.editLimits,
   }
@@ -142,6 +143,7 @@ async function run(data: WorkspaceWorkerDataV1)
     plan: result.plan,
     candidateBytes: result.candidateBytes,
     diff: result.diff,
+    editor: result.editor,
   }
 }
 

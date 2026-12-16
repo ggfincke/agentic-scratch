@@ -14,7 +14,7 @@ import type {
 import { createObservationTrace } from '../observation/observation-host.js'
 import {
   defaultObservationPlan,
-  MAX_RUNTIME_OBSERVATION_CAPS,
+  validateRuntimeObservationCeilingV1,
 } from '../observation/observation.js'
 import { decodeRuntimePngRgbaV1 } from '../observation/png-decode.js'
 import {
@@ -41,7 +41,9 @@ export interface ExecuteProfileScenarioOptionsV1
   readonly screenshotDir: string
   readonly signal?: AbortSignal
   readonly maxDurationMs?: number
+  readonly resourceProfile?: OpenProfileBrowserEngineOptionsV1['resourceProfile']
   readonly archiveLimits?: OpenProfileBrowserEngineOptionsV1['archiveLimits']
+  readonly observationCeiling?: OpenProfileBrowserEngineOptionsV1['observationCeiling']
 }
 export interface ProfileScenarioTraceV1 extends BrowserTrace
 {
@@ -103,6 +105,9 @@ export async function executeProfileScenarioV1(
   const maxTicks = scenario.maxTicks ?? DEFAULT_MAX_TICKS
   if (maxTicks > 10000) throw new Error('profile scenario exceeds 10000 ticks')
   const maxDurationMs = options.maxDurationMs ?? 120000
+  const observationCeiling = validateRuntimeObservationCeilingV1(
+    options.observationCeiling
+  )
   const snapshots: VmStateSnapshot[] = []
   const screenshots: ScreenshotRef[] = []
   const errors: string[] = []
@@ -128,6 +133,8 @@ export async function executeProfileScenarioV1(
         maxStateFrames: Math.max(1, maxTicks),
       },
       archiveLimits: options.archiveLimits,
+      resourceProfile: options.resourceProfile,
+      observationCeiling,
       signal: options.signal,
     })
     runtimeDescriptor = engine.runtimeDescriptor
@@ -170,7 +177,7 @@ export async function executeProfileScenarioV1(
     {
       const snapshot = await engine!.snapshot(label)
       snapshotBytes += Buffer.byteLength(JSON.stringify(snapshot))
-      if (snapshotBytes > MAX_RUNTIME_OBSERVATION_CAPS.traceBytesPerCell)
+      if (snapshotBytes > observationCeiling.traceBytesPerCell)
         throw new Error('profile snapshots exceed their trace byte bound')
       return snapshot
     }

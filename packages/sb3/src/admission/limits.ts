@@ -30,6 +30,12 @@ export const HARD_SB3_LIMITS: Readonly<Sb3Limits> = Object.freeze({
   maxTotalAssetBytes: 1024 * 1024 * 1024,
 })
 
+// only a host running a large project may opt into the larger final json budget
+export const LARGE_PROJECT_SB3_LIMITS = Object.freeze({
+  ...HARD_SB3_LIMITS,
+  maxProjectJsonBytes: 256 * 1024 * 1024,
+})
+
 function assertLimit(
   name: keyof Sb3Limits,
   value: number,
@@ -56,15 +62,20 @@ export function resolveSb3Limits(opts: Sb3LimitOptions = {}): Sb3Limits
 }
 
 export function resolveHardBoundedSb3Limits(
-  opts: Sb3LimitOptions = {}
+  opts: Sb3LimitOptions = {},
+  resourceProfile?: import('../edit-admission/edit-admission-limits.js').ResourceProfileNameV1
 ): Sb3Limits
 {
+  const ceiling =
+    resourceProfile === 'large-project'
+      ? LARGE_PROJECT_SB3_LIMITS
+      : HARD_SB3_LIMITS
   const limits = resolveSb3Limits(opts)
   for (const key of Object.keys(limits) as Array<keyof Sb3Limits>)
   {
-    if (limits[key] > HARD_SB3_LIMITS[key])
+    if (limits[key] > ceiling[key])
     {
-      throw new RangeError(`${key} cannot exceed ${HARD_SB3_LIMITS[key]}`)
+      throw new RangeError(`${key} cannot exceed ${ceiling[key]}`)
     }
   }
   return limits

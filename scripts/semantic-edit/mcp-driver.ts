@@ -14,7 +14,6 @@ import {
 import {
   EDIT_TOOL_NAMES,
   EditChangeContractRegistryV1,
-  PHASE_8_EDIT_LIMIT_AUTHORITY_V1,
   parseEditToolInputV1,
   toolOutputSchemaModel,
   validateSchemaValue,
@@ -27,7 +26,6 @@ import {
   type EditEvaluateRequestV1,
   type EditExportRequestV1,
   type EditInspectRequestV1,
-  type EditLimitKeyV1,
   type EditPreviewRequestV1,
   type EditRollbackRequestV1,
   type EditStatusRequestV1,
@@ -38,6 +36,7 @@ import {
 import {
   createAuditPredecessorHandoffManifestV1,
   editContractRegistryArtifactSetSha256V1,
+  editHostLimitsV1,
   measureToolProfileV1,
   parseAuditPredecessorHandoffManifestV1,
   parseEditMcpSecretMaterialV1,
@@ -177,6 +176,7 @@ const MAXIMUM_BOOTSTRAP_FILE_BYTES = 2 * 1024 * 1024
 
 interface PrepareSemanticEditMcpHostOptionsV1
 {
+  readonly resourceProfile?: SemanticEditHostBootstrapDescriptorV1['resourceProfile']
   readonly layout: SemanticEditRunLayoutV1
   readonly principalSha256: string
   readonly pinnedScratchRuntimeSourceSha256: string
@@ -425,20 +425,6 @@ function generatedSecretMaterial(): Readonly<Record<string, unknown>>
   })
 }
 
-function hostLimits(
-  field: 'defaultValue' | 'hardMaximum'
-): Readonly<Record<EditLimitKeyV1, number>>
-{
-  return Object.freeze(
-    Object.fromEntries(
-      Object.entries(PHASE_8_EDIT_LIMIT_AUTHORITY_V1).map(([key, value]) => [
-        key,
-        value[field],
-      ])
-    ) as Record<EditLimitKeyV1, number>
-  )
-}
-
 export function prepareSemanticEditMcpHostV1(
   options: PrepareSemanticEditMcpHostOptionsV1
 ): PreparedSemanticEditMcpHostV1
@@ -456,8 +442,12 @@ export function prepareSemanticEditMcpHostV1(
   const destinationManifestRelativePath = 'bootstrap/contract-registry.json'
   const registrationIdentities = new Map<string, string>()
   const registry = new EditChangeContractRegistryV1({
-    hostDefaultLimits: hostLimits('defaultValue'),
-    hostHardLimits: hostLimits('hardMaximum'),
+    hostDefaultLimits: editHostLimitsV1(
+      'defaultValue',
+      options.resourceProfile
+    ),
+    hostHardLimits: editHostLimitsV1('hardMaximum', options.resourceProfile),
+    resourceProfile: options.resourceProfile,
   })
   const copied = new Set<string>()
   const contractRegistryArtifacts: {
@@ -620,6 +610,9 @@ export function prepareSemanticEditMcpHostV1(
     secretMaterialRelativePath,
     evidenceSummaryRelativePath: options.evidenceSummaryRelativePath,
     predecessorManifestRelativePath,
+    ...(options.resourceProfile
+      ? { resourceProfile: options.resourceProfile }
+      : {}),
     ...(options.operatorFixture
       ? { operatorFixture: options.operatorFixture }
       : {}),
@@ -1096,7 +1089,8 @@ export function createSemanticEditMcpDriverV1(
 {
   const repositoryRoot = resolve(options.repositoryRoot)
   const serverPath = resolve(
-    options.serverPath ?? join(repositoryRoot, 'packages/mcp/dist/transport/server.js')
+    options.serverPath ??
+      join(repositoryRoot, 'packages/mcp/dist/transport/server.js')
   )
   if (!existsSync(serverPath))
     throw new Error(`authoritative MCP server is missing: ${serverPath}`)

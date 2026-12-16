@@ -30,6 +30,7 @@ import {
   type EditAdmissionStage,
   type EditSb3Admission,
   type ProjectJson,
+  type ResourceProfileNameV1,
 } from '@scratch-agent/sb3'
 import { analyzeStatic } from '@scratch-agent/static'
 import {
@@ -118,6 +119,8 @@ export interface SemanticEditArtifactPreflight
 interface SemanticEditArtifactPreflightOptions
 {
   onStage?: (event: SemanticEditPreflightStageEvent) => void
+  // host-only edit admission profile; absent admits under the standard limits
+  resourceProfile?: ResourceProfileNameV1
 }
 
 interface DiagnosticChanges
@@ -633,6 +636,9 @@ export async function inspectSemanticEditArtifact(
   try
   {
     admission = await admitSb3ForEdit(artifactBytes, {
+      ...(options.resourceProfile === undefined
+        ? {}
+        : { resourceProfile: options.resourceProfile }),
       onStage: (event) =>
       {
         if (event.stage === 'complete') return

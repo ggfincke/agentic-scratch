@@ -14,7 +14,7 @@ import {
   type EditToolName,
   type SemanticAuthoringAuthorityIdV2,
 } from '@scratch-agent/ir/edit'
-import { scanStrictJson } from '@scratch-agent/sb3'
+import { scanStrictJson, type ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
@@ -1092,6 +1092,7 @@ async function rederiveRetainedPreviewV1(input: {
   readonly sessionKey: string
   readonly pending: RetainedPendingAttemptV1
   readonly contract: BoundChangeContractV1
+  readonly resourceProfile: ResourceProfileNameV1 | undefined
 }): Promise<{
   readonly transaction: Awaited<
     ReturnType<ProductionTransactionExecutorV1['execute']>
@@ -1180,6 +1181,7 @@ async function rederiveRetainedPreviewV1(input: {
     ).canonicalTransaction,
     resolveAdmittedAsset: (assetToken) => assets.get(assetToken) ?? null,
     verifyHandle: () => true,
+    resourceProfile: input.resourceProfile,
   })
   const predicted = buildAppliedRevisionV1(
     {
@@ -1212,6 +1214,7 @@ async function retainedSameHeadAuthorityV1(input: {
   readonly clock: EditClockPort
   readonly contract: BoundChangeContractV1
   readonly preBudget: EditKernelReportV1['budget']
+  readonly resourceProfile: ResourceProfileNameV1 | undefined
 }): Promise<RecoveredSameHeadAuthorityV1 | null>
 {
   const tool = input.pending.attempt.toolName
@@ -1395,6 +1398,7 @@ async function retainedSameHeadAuthorityV1(input: {
       sessionKey: input.sessionKey,
       pending: input.pending,
       contract: input.contract,
+      resourceProfile: input.resourceProfile,
     })
     const candidate = await input.store.readImmutable(
       String(preview['candidateCacheKey'])
@@ -2835,6 +2839,8 @@ interface RecoverRetainedEditSessionsInputV1
   readonly resourceCatalogue?: EditRetainedResourceCataloguePortV1
   readonly invocation: HostInvocationContextV1
   readonly clock?: EditClockPort
+  // the host profile the retained sessions ran under; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly openPublicationRecoveryPort?: (
     authority: EditPublicationRecoveryAuthorityV1
   ) => Promise<EditPublicationRecoveryPortV1>
@@ -4085,6 +4091,7 @@ async function buildTerminalPlanV1(
     sessionKey,
     boundChangeContract: contract,
     transactionExecutor: new ProductionTransactionExecutorV1(),
+    resourceProfile: input.resourceProfile,
   })
   const alreadyTerminal =
     replay.state === 'closed-abandoned' ||
@@ -4386,6 +4393,7 @@ async function buildTerminalPlanV1(
       clock: input.clock ?? SYSTEM_EDIT_CLOCK,
       contract,
       preBudget: currentReport.budget,
+      resourceProfile: input.resourceProfile,
     })
     if (sameHead !== null)
     {
@@ -4720,6 +4728,7 @@ async function buildTerminalPlanV1(
           sessionKey,
           pending: previewAttempt,
           contract,
+          resourceProfile: input.resourceProfile,
         })
         predictedCandidateSha256 = rederived.predicted.head.candidateSha256
         pendingPreviewPredictions.set(
@@ -6364,6 +6373,7 @@ export async function recoverRetainedEditSessionsV1(
       sessionKey,
       boundChangeContract: contract,
       transactionExecutor: new ProductionTransactionExecutorV1(),
+      resourceProfile: input.resourceProfile,
     })
     if (
       !replay.ok ||
@@ -6377,6 +6387,7 @@ export async function recoverRetainedEditSessionsV1(
   }
   const inventory = await inventoryRetainedEditSessionsV1({
     artifactStore: input.artifactStore,
+    resourceProfile: input.resourceProfile,
   })
   const retainedTransportOutcomes = await retainedTransportOutcomesV1(
     input.artifactStore,

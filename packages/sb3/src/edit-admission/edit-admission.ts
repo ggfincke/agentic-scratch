@@ -9,8 +9,10 @@ import {
 } from '../admission/admission.js'
 import {
   resolveEditAdmissionLimits,
+  resourceProfileV1,
   type EditAdmissionLimitOptions,
   type EditAdmissionLimits,
+  type ResourceProfileNameV1,
 } from './edit-admission-limits.js'
 import { resolveHardBoundedSb3Limits } from '../admission/limits.js'
 import {
@@ -51,6 +53,8 @@ interface EditAdmissionStageEvent
 interface EditSb3AdmissionOptions extends AdmitOptions
 {
   editLimits?: EditAdmissionLimitOptions
+  // host-only; supplies the edit defaults & ceilings & the archive defaults
+  resourceProfile?: ResourceProfileNameV1
   onStage?: (event: EditAdmissionStageEvent) => void
 }
 
@@ -179,8 +183,17 @@ export async function admitSb3ForEdit(
 ): Promise<EditSb3Admission>
 {
   const { run, completed } = stageRunner(options)
-  const limits = resolveEditAdmissionLimits(options.editLimits)
-  const archiveLimits = resolveHardBoundedSb3Limits(options.limits)
+  const limits = resolveEditAdmissionLimits(
+    options.editLimits,
+    options.resourceProfile
+  )
+  const archiveLimits = resolveHardBoundedSb3Limits(
+    {
+      ...resourceProfileV1(options.resourceProfile).archiveDefaults,
+      ...options.limits,
+    },
+    options.resourceProfile
+  )
   const archive = await run('archive', () =>
     admitSb3(bytes, { limits: archiveLimits })
   )
@@ -220,11 +233,17 @@ export interface PackedProjectEditAdmission
 export async function admitPackedProjectForEdit(
   projectJsonText: string,
   assets: readonly Asset[],
-  options: Pick<EditSb3AdmissionOptions, 'editLimits' | 'onStage'> = {}
+  options: Pick<
+    EditSb3AdmissionOptions,
+    'editLimits' | 'resourceProfile' | 'onStage'
+  > = {}
 ): Promise<PackedProjectEditAdmission>
 {
   const { run, completed } = stageRunner(options)
-  const limits = resolveEditAdmissionLimits(options.editLimits)
+  const limits = resolveEditAdmissionLimits(
+    options.editLimits,
+    options.resourceProfile
+  )
   await run('archive', () => undefined)
   const { scanned, shaped, media } = await admitContents(
     projectJsonText,

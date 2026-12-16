@@ -19,6 +19,7 @@ import {
 } from '@scratch-agent/edit'
 import {
   buildRelay,
+  editResourceProfileV1,
   inspectSemanticEditArtifact,
   validateBehavioralLensSpecs,
   type BehavioralLensSpecV1,
@@ -26,19 +27,20 @@ import {
   type EditProductionPolicyDecoderV1,
 } from '@scratch-agent/eval'
 import {
-  MAX_RUNTIME_OBSERVATION_CAPS,
   RUNNER_OBSERVATION_SCHEMA_VERSION,
   runnerExecutionPoisonIssue,
   runtimeLineageManifestForBytes,
   runIdentityBoundBrowserScenario,
   runIdentityBoundScenario,
   validateObservationPlan,
+  validateRuntimeObservationCeilingV1,
   verifyMediaManifest,
   type IdentityBoundScenarioV1,
   type ObservationPlanV1,
   type RuntimeObservationCapsV1,
   type RuntimeLineageTargetInputV1,
 } from '@scratch-agent/runner'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { McpBoundaryError } from '../transport/errors.js'
 
 const LOCAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
@@ -66,6 +68,10 @@ export interface ProductionEditRuntimeReadinessPortV1
 export interface ProductionEditEvaluationPortsOptionsV1
 {
   readonly runtimeReadiness: ProductionEditRuntimeReadinessPortV1
+  // operator-only, from runtimeObservationCeilingV1 on resolved edit limits; absent keeps the standard ceiling
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // operator-only profile for evaluation admission & quotas; supplies the ceiling when none is explicit
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 export interface ProductionEditRuntimeReadinessProofV1
@@ -524,9 +530,12 @@ function exactObjectV1(
   return record
 }
 
-function runtimeCapsV1(value: unknown): RuntimeObservationCapsV1
+function runtimeCapsV1(
+  value: unknown,
+  ceiling: RuntimeObservationCapsV1
+): RuntimeObservationCapsV1
 {
-  const keys = Object.keys(MAX_RUNTIME_OBSERVATION_CAPS)
+  const keys = Object.keys(ceiling)
   const record = exactObjectV1(value, keys, 'runtime observation caps')
   for (const key of keys as (keyof RuntimeObservationCapsV1)[])
   {
@@ -534,7 +543,7 @@ function runtimeCapsV1(value: unknown): RuntimeObservationCapsV1
     if (
       !Number.isSafeInteger(observed) ||
       Number(observed) < 1 ||
-      Number(observed) > MAX_RUNTIME_OBSERVATION_CAPS[key]
+      Number(observed) > ceiling[key]
     )
       return refusal(`runtime observation cap ${key} is outside its bound`)
   }
@@ -542,7 +551,8 @@ function runtimeCapsV1(value: unknown): RuntimeObservationCapsV1
 }
 
 function runtimePolicyV1(
-  artifact: EditProductionPolicyArtifactV1
+  artifact: EditProductionPolicyArtifactV1,
+  ceiling: RuntimeObservationCapsV1
 ): ReturnType<EditProductionPolicyDecoderV1['decodeRuntimePolicy']>
 {
   if (artifact.binding.kind !== 'runtime')
@@ -560,7 +570,8 @@ function runtimePolicyV1(
     !Array.isArray(root.allowedNewDiagnosticFingerprints) ||
     root.allowedNewDiagnosticFingerprints.length > 128 ||
     root.allowedNewDiagnosticFingerprints.some(
-      (value) => typeof value !== 'string' || !LOWERCASE_SHA256_PATTERN.test(value)
+      (value) =>
+        typeof value !== 'string' || !LOWERCASE_SHA256_PATTERN.test(value)
     )
   )
     return refusal('runtime policy identity or bounded collections are invalid')
@@ -594,7 +605,7 @@ function runtimePolicyV1(
         'officialHeadless' | 'officialBrowser' | 'turboWarpBrowser',
       scenarioId: cell.scenarioId,
       observationPlan: plan.value,
-      observationCaps: runtimeCapsV1(cell.observationCaps),
+      observationCaps: runtimeCapsV1(cell.observationCaps, ceiling),
     })
   })
   return Object.freeze({
@@ -615,13 +626,22 @@ function lensPolicyV1(
   return validated.value[0]!
 }
 
-export const STRICT_EDIT_MCP_EVALUATION_POLICY_DECODER_V1: EditProductionPolicyDecoderV1 =
-  Object.freeze({
+// retained caps decode only within the host ceiling; absent keeps the standard one
+export function createEditMcpEvaluationPolicyDecoderV1(
+  observationCeiling?: RuntimeObservationCapsV1
+): EditProductionPolicyDecoderV1
+{
+  const ceiling = validateRuntimeObservationCeilingV1(observationCeiling)
+  return Object.freeze({
     decodeRuntimePolicy: (artifact: EditProductionPolicyArtifactV1) =>
-      runtimePolicyV1(artifact),
+      runtimePolicyV1(artifact, ceiling),
     decodeLensPolicy: (artifact: EditProductionPolicyArtifactV1) =>
       lensPolicyV1(artifact),
   })
+}
+
+export const STRICT_EDIT_MCP_EVALUATION_POLICY_DECODER_V1: EditProductionPolicyDecoderV1 =
+  createEditMcpEvaluationPolicyDecoderV1()
 
 export function createProductionEditEvaluationPortsV1(
   options: ProductionEditEvaluationPortsOptionsV1
@@ -652,11 +672,22 @@ export function createProductionEditEvaluationPortsV1(
     }
     return validateProductionEditRuntimeReadinessV1(value)
   }
+  // the decoder & evaluation share one validated ceiling, so neither admits caps the other refuses
+  const observationCeiling = validateRuntimeObservationCeilingV1(
+    options.observationCeiling ??
+      (options.resourceProfile === undefined
+        ? undefined
+        : editResourceProfileV1(options.resourceProfile).observationCeiling)
+  )
   const initial = readSnapshot()
   assertProductionEditRuntimeStartupReadyV1(initial)
   return Object.freeze({
     deterministic: new ProductionEditDeterministicEvaluationPortV1({
-      decoder: STRICT_EDIT_MCP_EVALUATION_POLICY_DECODER_V1,
+      decoder: createEditMcpEvaluationPolicyDecoderV1(observationCeiling),
+      observationCeiling,
+      ...(options.resourceProfile === undefined
+        ? {}
+        : { resourceProfile: options.resourceProfile }),
       availabilityEpoch: initial.availabilityEpoch,
       runnerAvailabilityProbe: {
         runnerAvailabilityV1: () => readSnapshot().runners,

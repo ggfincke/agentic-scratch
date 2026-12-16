@@ -1,12 +1,11 @@
 // packages/runner/src/browser/browser-host.ts
 // shared rendered-page launch, routing, network, input-guard, identity, & teardown policy
 
-import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { TURBOWARP_EXTENSION_ALLOWLIST_V1 } from '@scratch-agent/sb3'
+import { loadPinnedExtensionScriptsV1 } from '@scratch-agent/sb3'
 
 import {
   chromium,
@@ -403,16 +402,11 @@ function turboWarpExtensionScripts(): {
   )
   const routes: Record<string, string> = {}
   const scripts = new Map<string, Buffer>()
-  for (const entry of TURBOWARP_EXTENSION_ALLOWLIST_V1)
+  for (const entry of loadPinnedExtensionScriptsV1(vendor))
   {
-    const bytes = readFileSync(
-      join(vendor, basename(new URL(entry.url).pathname))
-    )
-    if (createHash('sha256').update(bytes).digest('hex') !== entry.scriptSha256)
-      throw new Error(`vendored ${entry.id} extension differs from its pin`)
     const route = `/__extensions/${entry.id}.js`
     routes[entry.url] = route
-    scripts.set(route, bytes)
+    scripts.set(route, entry.bytes)
   }
   return { routes, scripts }
 }
@@ -446,7 +440,10 @@ async function installOfflineRoute(
     // the archive in parts (project-parts.ts), each fulfilled body one devtools message under chromium's cap
     if (parsed.origin === ORIGIN && parsed.pathname === PROJECT_PATH)
     {
-      const parts = Math.max(1, Math.ceil(projectBody.byteLength / PROJECT_PART_BYTES))
+      const parts = Math.max(
+        1,
+        Math.ceil(projectBody.byteLength / PROJECT_PART_BYTES)
+      )
       const part = Number(parsed.searchParams.get('part'))
       if (parsed.search === '?parts')
         await route.fulfill({
@@ -454,11 +451,19 @@ async function installOfflineRoute(
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify({ byteLength: projectBody.byteLength, parts }),
         })
-      else if (parsed.searchParams.has('part') && Number.isInteger(part) && part >= 0 && part < parts)
+      else if (
+        parsed.searchParams.has('part') &&
+        Number.isInteger(part) &&
+        part >= 0 &&
+        part < parts
+      )
         await route.fulfill({
           status: 200,
           contentType: 'application/octet-stream',
-          body: projectBody.subarray(part * PROJECT_PART_BYTES, (part + 1) * PROJECT_PART_BYTES),
+          body: projectBody.subarray(
+            part * PROJECT_PART_BYTES,
+            (part + 1) * PROJECT_PART_BYTES
+          ),
         })
       else await route.fulfill({ status: 404, body: '' })
       return
