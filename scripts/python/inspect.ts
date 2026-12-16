@@ -11,7 +11,10 @@ import {
   summarizeProject,
 } from '@scratch-agent/ir'
 import { targetEntityEvidenceSetV1 } from '@scratch-agent/ir/edit'
-import { readAuthoringHostConfigurationV1 } from '@scratch-agent/mcp'
+import {
+  readAuthoringHostConfigurationV1,
+  resolveAuthoringResourceProfileV1,
+} from '@scratch-agent/mcp'
 import {
   admitSb3ForEdit,
   resourceProfileV1,
@@ -71,7 +74,10 @@ async function admissionOptions(args: Options)
         args['host-sha256']
       )
     : undefined
-  const resourceProfile = host?.configuration.resourceProfile ?? 'standard'
+  const resourceProfile = resolveAuthoringResourceProfileV1(
+    host?.configuration.resourceProfile,
+    process.env
+  )
   const permissions = host?.configuration.permissions
   const limits = resolveHardBoundedSb3Limits(
     {

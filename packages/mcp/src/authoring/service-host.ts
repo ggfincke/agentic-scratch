@@ -141,6 +141,14 @@ export function createAuthoringToolHostV1(
               workspaceId,
               buildId: requiredText(input, 'buildId'),
               destinationPath: requiredText(input, 'destinationPath'),
+              ...(input.expectedCandidateSha256 === undefined
+                ? {}
+                : {
+                    expectedCandidateSha256: requiredText(
+                      input,
+                      'expectedCandidateSha256'
+                    ),
+                  }),
               signal: context?.signal,
             })),
           }

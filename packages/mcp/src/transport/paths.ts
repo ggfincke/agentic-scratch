@@ -712,12 +712,15 @@ export function readRepairInput(
   return readSelectedInput(paths, value).bytes
 }
 
+// maxBytes is the trusted host's archive bound; repair & ordinary sessions keep
+// the standard default
 export function readSelectedInput(
   paths: RepairMcpPaths,
-  value: unknown
+  value: unknown,
+  maxBytes: number = MAX_INPUT_BYTES
 ): SelectedMcpInput
 {
-  return readSelectedProjectInputV1(paths, value, 'input')
+  return readSelectedProjectInputV1(paths, value, 'input', maxBytes)
 }
 
 export interface PublishedProjectInputAuthorityV1
@@ -731,7 +734,8 @@ export interface PublishedProjectInputAuthorityV1
 export function readPublishedProjectInputV1(
   paths: RepairMcpPaths,
   value: unknown,
-  authority: PublishedProjectInputAuthorityV1
+  authority: PublishedProjectInputAuthorityV1,
+  maxBytes: number = MAX_INPUT_BYTES
 ): SelectedMcpInput
 {
   const inputPath = absoluteToolPath(value, 'mcp.input-path-invalid')
@@ -742,7 +746,12 @@ export function readPublishedProjectInputV1(
       'project publication path does not match its exact retained claim'
     )
   }
-  const selected = readSelectedProjectInputV1(paths, inputPath, 'output')
+  const selected = readSelectedProjectInputV1(
+    paths,
+    inputPath,
+    'output',
+    maxBytes
+  )
   if (
     selected.sha256 !== authority.sha256 ||
     selected.byteLength !== authority.byteLength
@@ -759,7 +768,8 @@ export function readPublishedProjectInputV1(
 function readSelectedProjectInputV1(
   paths: RepairMcpPaths,
   value: unknown,
-  rootRole: 'input' | 'output'
+  rootRole: 'input' | 'output',
+  maxBytes: number
 ): SelectedMcpInput
 {
   const inputPath = absoluteToolPath(value, 'mcp.input-path-invalid')
@@ -805,11 +815,11 @@ function readSelectedProjectInputV1(
         'inputPath must name an existing regular file'
       )
     }
-    if (info.size > BigInt(MAX_INPUT_BYTES))
+    if (info.size > BigInt(maxBytes))
     {
       throw new RepairMcpBoundaryError(
         'mcp.input-too-large',
-        `input artifact exceeds ${MAX_INPUT_BYTES} bytes`
+        `input artifact exceeds ${maxBytes} bytes`
       )
     }
     const realInput = realpathSync(inputPath)
@@ -826,12 +836,17 @@ function readSelectedProjectInputV1(
         'inputPath changed during validation'
       )
     }
-    const bytes = readBoundedDescriptor(descriptor, MAX_INPUT_BYTES)
-    if (bytes.byteLength > MAX_INPUT_BYTES)
+    // reads one byte past the checked size, so growth shows as a stat change
+    // without zero-filling the whole cap for an ordinary file
+    const bytes = readBoundedDescriptor(
+      descriptor,
+      Math.min(maxBytes, Number(info.size))
+    )
+    if (bytes.byteLength > maxBytes)
     {
       throw new RepairMcpBoundaryError(
         'mcp.input-too-large',
-        `input artifact exceeds ${MAX_INPUT_BYTES} bytes`
+        `input artifact exceeds ${maxBytes} bytes`
       )
     }
     const selected = Uint8Array.from(bytes)
@@ -1000,13 +1015,14 @@ export function selectedInputLeaseEvidenceV1(
 export function recheckSelectedInputLeaseEvidenceV1(
   paths: RepairMcpPaths,
   expected: SelectedInputHostProvenanceV1,
-  retainedBytes: Uint8Array
+  retainedBytes: Uint8Array,
+  maxBytes: number = MAX_INPUT_BYTES
 ): SelectedInputLeaseEvidenceV1
 {
   let current: SelectedMcpInput
   try
   {
-    current = readSelectedInput(paths, expected.selectedPath)
+    current = readSelectedInput(paths, expected.selectedPath, maxBytes)
   }
   catch
   {
@@ -1034,13 +1050,14 @@ export function recheckSelectedInputLeaseEvidenceV1(
 
 export function recheckSelectedInputProvenanceV1(
   paths: RepairMcpPaths,
-  expected: SelectedInputHostProvenanceV1
+  expected: SelectedInputHostProvenanceV1,
+  maxBytes: number = MAX_INPUT_BYTES
 ): SelectedInputProvenanceRecheckV1
 {
   let current: SelectedMcpInput
   try
   {
-    current = readSelectedInput(paths, expected.selectedPath)
+    current = readSelectedInput(paths, expected.selectedPath, maxBytes)
   }
   catch (error)
   {

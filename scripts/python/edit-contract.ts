@@ -4,18 +4,18 @@
 import { join } from 'node:path'
 
 import {
+  editResourceProfileV1,
   editRuntimeHashV1,
   inspectSemanticEditArtifact,
+  reserveEditEvaluationMatrixV1,
 } from '@scratch-agent/eval'
 import {
   ProjectIR,
   captureProjectOrderedHeadEvidence,
   computeProjectDelta,
-  type ProjectOrderedCorrespondence,
   type UidSnapshot,
 } from '@scratch-agent/ir'
 import {
-  EVALUATION_LANE_ORDER_V1,
   buildSourceLineageV1,
   exactTargetRef,
   productionCanonicalValueSha256V1,
@@ -25,7 +25,6 @@ import {
 } from '@scratch-agent/edit'
 import {
   SEMANTICALLY_VALID_CHANGE_CONTRACT_SAMPLE,
-  activeOrderedSemanticLineages,
   applyTargetOperationV1,
   boundedDisplayStringV1,
   buildSemanticReferenceIndex,
@@ -39,11 +38,11 @@ import {
   type EditChangeContractRegistrationV1,
   type EditScenarioPolicyV1,
   type EditSemanticChangeContractV1,
-  type LaneRequirementV1,
 } from '@scratch-agent/ir/edit'
 import {
   DEFAULT_RUNTIME_OBSERVATION_CAPS,
   defaultObservationPlan,
+  type RuntimeObservationCapsV1,
 } from '@scratch-agent/runner'
 import {
   resourceProfileV1,
@@ -57,6 +56,10 @@ import {
   ensurePrivateDirectory,
   writeExclusive,
 } from '../semantic-edit/harness.js'
+import {
+  headlessLaneRequirementsV1,
+  unchangedTargetCorrespondenceV1,
+} from '../semantic-edit/contract-shapes.js'
 
 // a refusal the python side maps to EditRefusal; anything else is a bridge fault
 export class PythonEditRefusalV1 extends Error
@@ -125,7 +128,64 @@ const OUTPUT_BASENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.sb3$/u
 const MAX_SCENARIO_TICKS = 595
 const MAX_NAME_LENGTH = 1024
 
-function retainedPolicies(scenarioTicks: number): RetainedPolicyBundleV1
+// sizes the headless cell from the selected grant: list & slot caps cover what
+// its edit admission admits, & trace & snapshot bytes take an equal share of the
+// reserved attempt, all within the profile's observation ceiling
+function observationCapsForGrant(
+  scenarioSemanticSha256: string,
+  resourceProfile: ResourceProfileNameV1 | undefined
+): RuntimeObservationCapsV1
+{
+  const profile = editResourceProfileV1(resourceProfile)
+  const ceiling = profile.observationCeiling
+  const matrix = reserveEditEvaluationMatrixV1({
+    laneRequirements: headlessLaneRequirementsV1(),
+    scenarios: [
+      {
+        scenarioId: SCENARIO_ID,
+        applicability: 'baselineAndCandidate',
+        semanticPolicySha256: scenarioSemanticSha256,
+      },
+    ],
+    artifactSides: ['baseline', 'candidate'],
+    resourceProfile,
+  })
+  if (matrix.status !== 'reserved')
+    throw new Error(`python edit matrix refused: ${matrix.detail}`)
+  const attemptTraceBytes = Math.min(
+    ceiling.traceBytesPerAttempt,
+    profile.resourcePolicy.structuredRuntimeTraceBytesPerEvaluationAttempt
+  )
+  const cellTraceBytes = Math.min(
+    ceiling.traceBytesPerCell,
+    matrix.reservedTraceBytesPerCell,
+    Math.floor(attemptTraceBytes / matrix.cells.length)
+  )
+  return Object.freeze({
+    listItemsPerList: Math.min(
+      ceiling.listItemsPerList,
+      profile.editLimits.maxListItemsPerList
+    ),
+    scalarSlotsPerSnapshot: Math.min(
+      ceiling.scalarSlotsPerSnapshot,
+      profile.editLimits.maxRuntimeScalarSlots
+    ),
+    scalarBytesPerValue: DEFAULT_RUNTIME_OBSERVATION_CAPS.scalarBytesPerValue,
+    snapshotBytes: Math.min(ceiling.snapshotBytes, cellTraceBytes),
+    recordsPerCell: Math.min(
+      ceiling.recordsPerCell,
+      profile.resourcePolicy
+        .structuredRuntimeObservationRecordsPerLaneScenarioSide
+    ),
+    traceBytesPerCell: cellTraceBytes,
+    traceBytesPerAttempt: attemptTraceBytes,
+  })
+}
+
+function retainedPolicies(
+  scenarioTicks: number,
+  resourceProfile: ResourceProfileNameV1 | undefined
+): RetainedPolicyBundleV1
 {
   const scenario = Object.freeze({
     scenarioId: SCENARIO_ID,
@@ -139,6 +199,7 @@ function retainedPolicies(scenarioTicks: number): RetainedPolicyBundleV1
       { do: 'snapshot' as const, label: 'settled' },
     ]),
   }) satisfies EditScenarioPolicyV1
+  const scenarioSemanticSha256 = scenarioPolicyValueSemanticSha256V1(scenario)
   const runtime = Object.freeze({
     schemaVersion: 1,
     cells: Object.freeze([
@@ -146,7 +207,10 @@ function retainedPolicies(scenarioTicks: number): RetainedPolicyBundleV1
         lane: 'officialHeadless',
         scenarioId: SCENARIO_ID,
         observationPlan: defaultObservationPlan(),
-        observationCaps: DEFAULT_RUNTIME_OBSERVATION_CAPS,
+        observationCaps: observationCapsForGrant(
+          scenarioSemanticSha256,
+          resourceProfile
+        ),
       }),
     ]),
     allowedNewDiagnosticFingerprints: Object.freeze([]),
@@ -166,7 +230,7 @@ function retainedPolicies(scenarioTicks: number): RetainedPolicyBundleV1
     scenario: scenarioBytes,
     runtime: runtimeBytes,
     lens: lensBytes,
-    scenarioSemanticSha256: scenarioPolicyValueSemanticSha256V1(scenario),
+    scenarioSemanticSha256,
     runtimeSemanticSha256: semanticHashV1('evidence-content', {
       kind: 'python-edit-runtime-policy',
       id: 'python-edit',
@@ -178,53 +242,6 @@ function retainedPolicies(scenarioTicks: number): RetainedPolicyBundleV1
       artifactSha256: sha256Hex(lensBytes),
     }),
   })
-}
-
-function laneRequirements(): readonly LaneRequirementV1[]
-{
-  return EVALUATION_LANE_ORDER_V1.map((lane) =>
-    lane === 'projectPreflight' || lane === 'officialHeadless'
-      ? {
-          lane,
-          disposition: 'required' as const,
-          requiredUnavailableResult: 'unavailable' as const,
-        }
-      : { lane, disposition: 'forbidden' as const }
-  )
-}
-
-function unchangedTargetCorrespondence(
-  beforeRevisionIdentity: string,
-  afterRevisionIdentity: string,
-  semanticSourceSha256: string,
-  lineage: ReturnType<typeof buildSourceLineageV1>['active']
-): ProjectOrderedCorrespondence
-{
-  const lineageIds = activeOrderedSemanticLineages(lineage, 'target', null).map(
-    (record) => record.lineageId
-  )
-  return Object.freeze({
-    beforeRevisionIdentity,
-    afterRevisionIdentity,
-    beforeSemanticSourceSha256: semanticSourceSha256,
-    afterSemanticSourceSha256: semanticSourceSha256,
-    targets: {
-      collectionKind: 'targets',
-      collectionPath: '/targets',
-      beforeCollectionPath: '/targets',
-      afterCollectionPath: '/targets',
-      ownerLineageId: null,
-      targetOwnerLineageId: null,
-      containerLineageId: null,
-      beforeLineageIds: lineageIds,
-      afterLineageIds: lineageIds,
-      members: lineageIds.map((lineageId, index) => ({
-        lineageId,
-        beforeIndex: index,
-        afterIndex: index,
-      })),
-    },
-  }) as ProjectOrderedCorrespondence
 }
 
 // replays the rename on a private clone exactly as the production transaction
@@ -295,7 +312,7 @@ async function renameChangeFingerprint(input: {
     activeLineage: lineage,
   })
   const candidateBytes = await candidate.toSb3()
-  const correspondence = unchangedTargetCorrespondence(
+  const correspondence = unchangedTargetCorrespondenceV1(
     input.sourceArtifactSha256,
     sha256Hex(candidateBytes),
     semanticSourceSha256,
@@ -518,7 +535,10 @@ export async function compilePythonEditContractV1(
     kind: 'exact',
     basename: options.outputBasename,
   }
-  const policies = retainedPolicies(options.scenarioTicks)
+  const policies = retainedPolicies(
+    options.scenarioTicks,
+    options.resourceProfile
+  )
   contract.policyBindings = [
     {
       bindingId: 'scenario-policy',
@@ -573,7 +593,7 @@ export async function compilePythonEditContractV1(
           required: true,
         },
       ],
-      laneRequirements: laneRequirements(),
+      laneRequirements: headlessLaneRequirementsV1(),
     },
   ]
   contract.exportRequiredPlanId = PYTHON_EDIT_EVALUATION_PLAN_ID

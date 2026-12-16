@@ -35,7 +35,10 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
 {
   readonly #options: EditProductionEvaluationOptionsV1
   readonly #runnerAvailabilityProbe: ProductionEditRunnerAvailabilityProbeV1 | null
-  #availabilityEpoch: number
+  // * the probe's own epoch, the only baseline a probe regression is judged by
+  #probedEpoch: number
+  // local poisonings advance the advertised epoch past the probe's, never the baseline
+  #poisonEpochs = 0
   #poisonSha256: string | null = null
 
   constructor(
@@ -55,12 +58,16 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
         : { resourceProfile: options.resourceProfile }),
     }
     this.#runnerAvailabilityProbe = options.runnerAvailabilityProbe ?? null
-    this.#availabilityEpoch = options.availabilityEpoch ?? 0
-    if (
-      !Number.isSafeInteger(this.#availabilityEpoch) ||
-      this.#availabilityEpoch < 0
-    )
+    this.#probedEpoch = options.availabilityEpoch ?? 0
+    if (!Number.isSafeInteger(this.#probedEpoch) || this.#probedEpoch < 0)
       throw new TypeError('runner availability epoch must be a count')
+  }
+
+  // both parts only grow, so the advertised epoch is monotonic & each local
+  // poisoning lands on a fresh epoch rather than relabelling a seen one
+  #availabilityEpochV1(): number
+  {
+    return this.#probedEpoch + this.#poisonEpochs
   }
 
   runnerAvailabilityV1(): readonly RunnerAvailabilityV1[]
@@ -70,24 +77,25 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
         EDIT_EVALUATION_RUNNER_LANES_V1.map((lane) => ({
           lane,
           availability: 'unavailable' as const,
-          availabilityEpoch: this.#availabilityEpoch,
+          availabilityEpoch: this.#probedEpoch,
         }))
     )
     const probedEpoch = probed[0]!.availabilityEpoch
-    if (probedEpoch < this.#availabilityEpoch)
+    if (probedEpoch < this.#probedEpoch)
       throw new TypeError('runner availability probe epoch regressed')
-    this.#availabilityEpoch = probedEpoch
+    this.#probedEpoch = probedEpoch
+    const epoch = this.#availabilityEpochV1()
     const deterministicRows = validatedRunnerAvailabilityV1(
       probed.map((row) =>
         row.lane === 'nativeVisual'
           ? {
               lane: row.lane,
               availability: 'unavailable' as const,
-              availabilityEpoch: this.#availabilityEpoch,
+              availabilityEpoch: epoch,
             }
-          : row
+          : { ...row, availabilityEpoch: epoch }
       ),
-      this.#availabilityEpoch
+      epoch
     )
     const poisonSha256 = this.#poisonSha256
     if (poisonSha256 === null) return deterministicRows
@@ -98,11 +106,11 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
           : {
               lane: row.lane,
               availability: 'poisoned' as const,
-              availabilityEpoch: this.#availabilityEpoch,
+              availabilityEpoch: epoch,
               poisonSha256,
             }
       ),
-      this.#availabilityEpoch
+      epoch
     )
   }
 
@@ -148,8 +156,8 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
         {
           const probed = this.#runnerAvailabilityProbe?.runnerAvailabilityV1()
           if (probed !== undefined)
-            this.#availabilityEpoch = Math.max(
-              this.#availabilityEpoch,
+            this.#probedEpoch = Math.max(
+              this.#probedEpoch,
               validatedRunnerAvailabilityV1(probed)[0]!.availabilityEpoch
             )
         }
@@ -157,10 +165,10 @@ export class ProductionEditDeterministicEvaluationPortV1 implements EditDetermin
         {
           // poisoning remains monotonic even when the health probe itself fails
         }
-        this.#availabilityEpoch += 1
+        this.#poisonEpochs += 1
         this.#poisonSha256 = semanticHashV1('evidence-content', {
           kind: 'production-evaluation-engine-poison',
-          availabilityEpoch: this.#availabilityEpoch,
+          availabilityEpoch: this.#availabilityEpochV1(),
           message: error instanceof Error ? error.message : String(error),
         })
       }

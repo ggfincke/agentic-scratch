@@ -262,6 +262,7 @@ export interface EditKernelReplayResultV1
   verifiedCertificateCount: number
   verifiedExportCount: number
   publishedSha256: string | null
+  publishedByteLength: number | null
   exportReceiptSha256: string | null
   // how many agent-produced external observations replay reproduced without
   // running an agent; the zero-agent claim is empty if this is never counted

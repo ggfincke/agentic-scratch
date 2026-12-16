@@ -85,7 +85,11 @@ import {
   type SemanticLineageSnapshot,
   type StandaloneMediaRefV1,
 } from '@scratch-agent/ir/edit'
-import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
+import {
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+  type Sb3Limits,
+} from '@scratch-agent/sb3'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
 import {
@@ -3180,7 +3184,11 @@ export class EditSessionV1
     catch (persistenceError)
     {
       if (recoveryOnPersistenceFailure)
-        return this.#requireEvaluationRecoveryV1(persistenceError)
+        return this.#requireEvaluationRecoveryV1(
+          new Error(
+            `${error instanceof Error ? error.message : String(error)}; retaining the refusal also failed: ${persistenceError instanceof Error ? persistenceError.message : String(persistenceError)}`
+          )
+        )
       throw persistenceError
     }
     this.#budget = {
@@ -3198,6 +3206,13 @@ export class EditSessionV1
   async #currentCandidateBytes(): Promise<Uint8Array>
   {
     return this.#store.readImmutable(this.#revisions.at(-1)!.candidateKey)
+  }
+
+  // retained revisions were admitted under the host grant, so restore &
+  // evaluation reopen them under its archive bound; absent is standard
+  #archiveReadOptions(): { readonly limits: Readonly<Sb3Limits> }
+  {
+    return { limits: resourceProfileV1(this.#resourceProfile).archiveDefaults }
   }
 
   #clearCurrentInspectionSnapshot(): void
@@ -4361,6 +4376,7 @@ export class EditSessionV1
     toolName: string
     requestId: string
     principalSha256: string
+    readonly transportRequest?: unknown
   }): EditIdempotentOutcomeProjectionV1 | null
   {
     const namespaceSha256 = this.#namespaceSha256(
@@ -4369,7 +4385,13 @@ export class EditSessionV1
       input.principalSha256
     )
     const outcome = this.#idempotency.get(namespaceSha256)
-    if (!outcome) return null
+    if (
+      !outcome ||
+      (input.transportRequest !== undefined &&
+        editCanonicalSha256V1(input.transportRequest) !==
+          outcome.transportRequestSha256)
+    )
+      return null
     return Object.freeze({
       namespaceSha256,
       requestSha256: outcome.requestSha256,
@@ -6939,9 +6961,13 @@ export class EditSessionV1
         const selectedBytes = await this.#store.readImmutable(
           selected.candidateKey
         )
-        const fromProject = await ProjectIR.fromSb3(fromBytes)
-        const selectedProject = await ProjectIR.fromSb3(selectedBytes)
-        const sourceProject = await ProjectIR.fromSb3(this.#sourceBytes)
+        const archive = this.#archiveReadOptions()
+        const fromProject = await ProjectIR.fromSb3(fromBytes, archive)
+        const selectedProject = await ProjectIR.fromSb3(selectedBytes, archive)
+        const sourceProject = await ProjectIR.fromSb3(
+          this.#sourceBytes,
+          archive
+        )
         const sourceLineage = buildSourceLineageV1(
           sourceProject,
           this.semanticSourceSha256
@@ -7553,8 +7579,12 @@ export class EditSessionV1
         )
         const baselineBytes = this.#sourceBytes
         const candidateBytes = await this.#currentCandidateBytes()
-        const baselineProject = await ProjectIR.fromSb3(baselineBytes)
-        const candidateProject = await ProjectIR.fromSb3(candidateBytes)
+        const archive = this.#archiveReadOptions()
+        const baselineProject = await ProjectIR.fromSb3(baselineBytes, archive)
+        const candidateProject = await ProjectIR.fromSb3(
+          candidateBytes,
+          archive
+        )
         const baselineRevision = this.#revisions[0]!
         const candidateRevision = this.#revisions.at(-1)!
         const baselineLineage = validateSemanticLineageSnapshot(

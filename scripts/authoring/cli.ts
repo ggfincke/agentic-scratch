@@ -1,10 +1,6 @@
 // scripts/authoring/cli.ts
 // run retained authoring stages through the shared operator-scoped service, one per process or a session of them
 
-import {
-  resourceProfileV1,
-  type ResourceProfileNameV1,
-} from '@scratch-agent/sb3'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { clearTimeout, setTimeout } from 'node:timers'
@@ -14,6 +10,7 @@ import {
 } from '@scratch-agent/edit'
 import {
   readAuthoringHostConfigurationV1,
+  resolveAuthoringResourceProfileV1,
   createAuthoringToolHostV1,
   describeStandardAuthoringCatalogV2,
   type AuthoringToolNameV1,
@@ -27,6 +24,7 @@ const STAGES = [
   'evaluate',
   'export',
   'recover-export',
+  'verify-export',
   'inspect',
   'close',
   'replay',
@@ -40,6 +38,7 @@ const OPTIONS = new Set([
   'build',
   'export',
   'output',
+  'expected-sha256',
   'collection',
   'cursor',
   'limit',
@@ -53,7 +52,7 @@ function stageOf(command: unknown, args: Options): string
 {
   if (typeof command !== 'string' || !STAGES.includes(command))
     throw new Error(
-      'use open, plan, build, evaluate, export, recover-export, inspect, close, replay or session'
+      'use open, plan, build, evaluate, export, verify-export, recover-export, inspect, close, replay or session'
     )
   if (command === 'recover-export' && (!args.workspace || !args.export))
     throw new Error(
@@ -111,14 +110,13 @@ async function connect(
     configPath,
     args['host-sha256']
   )
+  const resourceProfile = resolveAuthoringResourceProfileV1(
+    configuration.resourceProfile,
+    process.env
+  )
   const service = await createAuthoringWorkspaceServiceV1({
     permissions: configuration.permissions,
-    // only the process owner can opt in, independently of workspace contents
-    resourceProfile: resourceProfileV1(
-      configuration.resourceProfile ??
-        (process.env.SCRATCH_AGENT_RESOURCE_PROFILE as
-          ResourceProfileNameV1 | undefined)
-    ).name,
+    resourceProfile,
   })
   const host = createAuthoringToolHostV1(service)
   own(host)
@@ -142,6 +140,8 @@ async function run(
   if (args.build) input.buildId = args.build
   if (args.export) input.exportId = args.export
   if (args.output) input.destinationPath = resolve(args.output)
+  if (args['expected-sha256'] !== undefined)
+    input.expectedCandidateSha256 = args['expected-sha256']
   if (args.collection) input.collection = args.collection
   if (args.cursor) input.cursor = args.cursor
   if (args.limit) input.limit = Number(args.limit)
@@ -163,13 +163,19 @@ async function run(
       input.planId = planned.planId
     }
   }
-  if (stage === 'replay')
+  if (stage === 'replay' || stage === 'verify-export')
   {
     if (
       typeof input.workspaceId !== 'string' ||
       typeof input.buildId !== 'string'
     )
-      throw new Error('replay requires --workspace and --build identities')
+      throw new Error(stage + ' requires --workspace and --build identities')
+    if (stage === 'verify-export')
+      return service.verifyExport({
+        workspaceId: input.workspaceId,
+        buildId: input.buildId,
+        signal,
+      })
     const result = await service.replay({
       workspaceId: input.workspaceId,
       buildId: input.buildId,
@@ -233,6 +239,11 @@ async function session(
         if (signal.aborted) throw error
         print({
           ok: false,
+          ...(error instanceof Error &&
+          'code' in error &&
+          typeof error.code === 'string'
+            ? { code: error.code }
+            : {}),
           message: error instanceof Error ? error.message : String(error),
         })
       }

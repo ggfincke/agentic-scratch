@@ -248,6 +248,19 @@ function assetManifestSha256(admission: EditSb3Admission): string
   return sha256Parts(parts)
 }
 
+export function editAdmissionProfileSha256V1(
+  archiveLimits: EditSb3Admission['archive']['limits'],
+  editLimits: EditSb3Admission['limits']
+): string
+{
+  const profile = JSON.stringify({
+    schemaVersion: 1,
+    archiveLimits,
+    editLimits,
+  })
+  return sha256Parts([utf8(profile)])
+}
+
 function semanticSourceIdentity(
   artifactBytes: Uint8Array,
   admission: EditSb3Admission
@@ -257,11 +270,6 @@ function semanticSourceIdentity(
 }
 {
   const serializedTargets = JSON.stringify(admission.project.targets)
-  const admissionProfile = JSON.stringify({
-    schemaVersion: 1,
-    archiveLimits: admission.archive.limits,
-    editLimits: admission.limits,
-  })
   const projection: EditSemanticSourceIdentityHashProjectionV1 = {
     schemaVersion: 1,
     admissionSchemaVersion: 1,
@@ -275,7 +283,10 @@ function semanticSourceIdentity(
     // the conservative V1 projection binds every raw JSON field, including all
     // unknown content, without normalizing legacy source strings.
     protectedUnknownContentSha256: admission.archive.metrics.projectJsonSha256,
-    admissionProfileSha256: sha256Parts([utf8(admissionProfile)]),
+    admissionProfileSha256: editAdmissionProfileSha256V1(
+      admission.archive.limits,
+      admission.limits
+    ),
   }
   return { projection, sha256: semanticHashV1('semantic-source', projection) }
 }

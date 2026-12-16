@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ._transport import ToolkitError, node_executable, sha256_file
+from ._transport import ToolkitError, _StderrTail, node_executable, sha256_file
 
 TOOLKIT_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_SCRIPT = 'scripts/python/edit.ts'
@@ -50,6 +50,42 @@ class EditHostError(EditError):
 class EditSourceChanged(EditError):
     """The original .sb3 no longer matches the hash recorded when the session opened."""
 
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        stage: str | None = None,
+        detail: dict[str, Any] | None = None,
+        export_receipt: dict[str, Any] | None = None,
+    ) -> None:
+        merged = dict(detail or {})
+        if export_receipt is not None:
+            merged['exportReceipt'] = export_receipt
+        super().__init__(code, message, stage=stage, detail=merged)
+        self.export_receipt = export_receipt
+
+
+def _attach_cleanup_errors(primary: BaseException, errors: list[BaseException]) -> None:
+    for error in errors:
+        primary.add_note(f'cleanup error: {type(error).__name__}: {error}')
+    if isinstance(primary, ToolkitError):
+        entries = primary.detail.setdefault('cleanupErrors', [])
+        for error in errors:
+            entries.append(
+                error.to_dict()
+                if isinstance(error, ToolkitError)
+                else {'type': type(error).__name__, 'message': str(error)}
+            )
+
+
+def _edit_sha256(path: Path, stage: str) -> str:
+    try:
+        return sha256_file(path, stage=stage)
+    except ToolkitError as error:
+        cause = error.__cause__ or error
+        raise EditError(error.code, error.message, stage=stage) from cause
+
 
 @dataclass(frozen=True)
 class RenameSprite:
@@ -65,38 +101,74 @@ class RenameSprite:
 class _Bridge:
     """One node child running the edit bridge, w/ bounded jsonl over its pipes."""
 
-    def __init__(self, session_root: Path, profile: str) -> None:
+    def __init__(
+        self,
+        session_root: Path,
+        profile: str,
+        *,
+        readonly: bool = False,
+        stage: str = 'host',
+    ) -> None:
         if profile not in ('standard', 'large-project', 'compact-media'):
             raise EditRefusal('host', 'python.invalid_profile', f'unknown resource profile {profile!r}')
         if not (TOOLKIT_ROOT / BRIDGE_SCRIPT).is_file():
-            raise EditBridgeError('edit_bridge.missing', f'{TOOLKIT_ROOT / BRIDGE_SCRIPT} is absent')
-        self._stderr = open(session_root / STDERR_FILE, 'ab')
+            raise EditBridgeError(
+                'edit_bridge.missing', f'{TOOLKIT_ROOT / BRIDGE_SCRIPT} is absent', stage=stage
+            )
+        try:
+            node = node_executable()
+        except ToolkitError as error:
+            raise EditBridgeError(error.code, error.message, stage=stage) from error
+        self._stderr: Any = None
+        self.log_path: Path | None = None
+        if readonly:
+            stderr_target: Any = subprocess.PIPE
+        else:
+            log_path = session_root / STDERR_FILE
+            try:
+                self._stderr = open(log_path, 'ab')
+            except OSError as error:
+                raise EditError('io.write_failed', f'{log_path}: {error}', stage=stage) from error
+            self.log_path = log_path
+            stderr_target = self._stderr
         try:
             self._process = subprocess.Popen(
-                [node_executable(), '--import', 'tsx', BRIDGE_SCRIPT, profile],
+                [node, '--import', 'tsx', BRIDGE_SCRIPT, profile],
                 cwd=TOOLKIT_ROOT,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=self._stderr,
+                stderr=stderr_target,
                 start_new_session=True,
             )
+        except OSError as error:
+            if self._stderr is not None:
+                self._stderr.close()
+            raise EditBridgeError('edit_bridge.spawn_failed', str(error), stage=stage) from error
         except BaseException:
-            self._stderr.close()
+            if self._stderr is not None:
+                self._stderr.close()
             raise
+        self._stderr_tail: _StderrTail | None = (
+            _StderrTail(self._process.stderr) if readonly else None
+        )
         self._selector = selectors.DefaultSelector()
         self._selector.register(self._process.stdout, selectors.EVENT_READ)
         self._pending = bytearray()
         self._released = False
         self._next_id = 1
-        self.log_path = session_root / STDERR_FILE
 
     @property
     def alive(self) -> bool:
         return self._process.poll() is None
 
+    def _stderr_text(self) -> str:
+        return self._stderr_tail.text() if self._stderr_tail is not None else ''
+
     def _fail(self, code: str, message: str, op: str) -> EditBridgeError:
         self.kill()
-        return EditBridgeError(code, f'{message}; see {self.log_path}', stage=op)
+        if self.log_path is not None:
+            return EditBridgeError(code, f'{message}; see {self.log_path}', stage=op)
+        return EditBridgeError(code, message, stage=op, stderr_tail=self._stderr_text())
 
     def _read_line(self, deadline: float, op: str) -> bytes:
         fd = self._process.stdout.fileno()
@@ -118,7 +190,16 @@ class _Bridge:
 
     def call(self, op: str, args: dict[str, Any], timeout_s: float) -> Any:
         if not self.alive:
-            raise EditBridgeError('edit_bridge.exited', f'bridge is not running; see {self.log_path}', stage=op)
+            if self.log_path is not None:
+                raise EditBridgeError(
+                    'edit_bridge.exited', f'bridge is not running; see {self.log_path}', stage=op
+                )
+            raise EditBridgeError(
+                'edit_bridge.exited',
+                'bridge is not running',
+                stage=op,
+                stderr_tail=self._stderr_text(),
+            )
         request_id = self._next_id
         self._next_id += 1
         line = json.dumps({'id': request_id, 'op': op, 'args': args}, separators=(',', ':')).encode()
@@ -137,7 +218,12 @@ class _Bridge:
         error = response.get('error') or {}
         if error.get('kind') == 'refusal':
             raise EditRefusal(str(error.get('tool')), str(error.get('code')), str(error.get('message')))
-        raise EditHostError('edit_host.failed', f"{error.get('name')}: {error.get('message')}", stage=op)
+        raise EditHostError(
+            'edit_host.failed',
+            f"{error.get('name')}: {error.get('message')}",
+            stage=op,
+            stderr_tail=self._stderr_text(),
+        )
 
     def _decode(self, line: bytes, op: str) -> dict[str, Any]:
         try:
@@ -174,10 +260,15 @@ class _Bridge:
             return
         self._released = True
         self._selector.close()
-        for stream in (self._process.stdin, self._process.stdout):
+        if self._stderr_tail is not None:
+            self._stderr_tail.join(1.0)
+        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
             if stream and not stream.closed:
-                stream.close()
-        if not self._stderr.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self._stderr is not None and not self._stderr.closed:
             self._stderr.close()
 
 
@@ -200,6 +291,7 @@ class EditSession:
         self.source_sha256 = str(described['sourceSha256'])
         self.session_id = str(described['sessionId'])
         self.exported_path: Path | None = None
+        self.export_receipt: dict[str, Any] | None = None
         self._terminal = described.get('exported') is not None
 
     @classmethod
@@ -214,15 +306,27 @@ class EditSession:
         *,
         resource_profile: str = 'standard',
     ) -> 'EditSession':
-        source = Path(source).resolve(strict=True)
-        if not source.is_file() or source.suffix != '.sb3':
+        try:
+            source = Path(source).resolve(strict=True)
+            is_file = source.is_file()
+        except FileNotFoundError as error:
+            raise EditError('edit.source_missing', f'{source}: {error}', stage='open') from error
+        except OSError as error:
+            raise EditError('edit.source_unavailable', f'{source}: {error}', stage='open') from error
+        if not is_file or source.suffix != '.sb3':
             raise EditRefusal('open', 'python.source_invalid', f'{source} is not an .sb3 file')
-        root = Path(session_root).resolve()
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if any(root.iterdir()):
+        try:
+            root = Path(session_root).resolve()
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            has_entries = any(root.iterdir())
+        except OSError as error:
+            raise EditError(
+                'edit.session_root_unavailable', f'{session_root}: {error}', stage='open'
+            ) from error
+        if has_entries:
             raise EditRefusal('open', 'python.session_root_not_empty', f'{root} must be new or empty')
-        source_sha256 = sha256_file(source)
-        bridge = _Bridge(root, resource_profile)
+        source_sha256 = _edit_sha256(source, 'open')
+        bridge = _Bridge(root, resource_profile, stage='open')
         try:
             described = bridge.call(
                 'open',
@@ -241,8 +345,22 @@ class EditSession:
             raise
         session = cls(bridge, root, timeout_s, described)
         if session.source_sha256 != source_sha256:
-            session.shutdown()
-            raise EditSourceChanged('edit.source_changed', f'{source} changed while the session opened')
+            drift = EditSourceChanged(
+                'edit.source_changed',
+                f'{source} changed while the session opened',
+                stage='open',
+                detail={
+                    'sourcePath': str(source),
+                    'expectedSha256': source_sha256,
+                    'actualSha256': session.source_sha256,
+                },
+            )
+            try:
+                session.shutdown()
+            except Exception as cleanup_error:
+                session._bridge.kill()
+                _attach_cleanup_errors(drift, [cleanup_error])
+            raise drift
         return session
 
     @staticmethod
@@ -252,25 +370,96 @@ class EditSession:
         Use it after a crash: the toolkit host cannot resume a session it did not close, so this
         reports the retained head, certificates and publication, and whether the source is intact.
         """
-        root = Path(session_root).resolve(strict=True)
-        if not (root / STATE_FILE).is_file():
+        try:
+            root = Path(session_root).resolve(strict=True)
+            has_state = (root / STATE_FILE).is_file()
+        except FileNotFoundError as error:
+            raise EditError(
+                'edit.session_root_missing', f'{session_root}: {error}', stage='report'
+            ) from error
+        except OSError as error:
+            raise EditError(
+                'edit.session_root_unavailable', f'{session_root}: {error}', stage='report'
+            ) from error
+        if not has_state:
             raise EditRefusal('report', 'python.session_root_invalid', f'{root} holds no edit session')
-        bridge = _Bridge(root, resource_profile)
+        bridge = _Bridge(root, resource_profile, readonly=True, stage='report')
         try:
             result = bridge.call('report', {'sessionRoot': str(root)}, timeout_s)
             bridge.call('shutdown', {}, timeout_s)
+            bridge.wait_exit()
         finally:
             bridge.kill()
         source = Path(result['sourcePath'])
-        result['sourceUnchanged'] = source.is_file() and sha256_file(source) == result['sourceSha256']
+        try:
+            source_is_file = source.is_file()
+        except OSError as error:
+            raise EditError('io.read_failed', f'{source}: {error}', stage='report') from error
+        if not source_is_file:
+            result['sourceUnchanged'] = False
+        else:
+            try:
+                result['sourceUnchanged'] = sha256_file(source, stage='report') == result['sourceSha256']
+            except ToolkitError as error:
+                if isinstance(error.__cause__, FileNotFoundError):
+                    result['sourceUnchanged'] = False
+                else:
+                    cause = error.__cause__ or error
+                    raise EditError(error.code, error.message, stage='report') from cause
         return result
 
     def _call(self, op: str, **args: Any) -> Any:
         return self._bridge.call(op, args, self.timeout_s)
 
-    def _check_source(self) -> None:
-        if sha256_file(self.source_path) != self.source_sha256:
-            raise EditSourceChanged('edit.source_changed', f'{self.source_path} changed during the session')
+    def _check_source(
+        self,
+        stage: str,
+        *,
+        export_receipt: dict[str, Any] | None = None,
+    ) -> None:
+        when = (
+            f'after {stage} completed'
+            if export_receipt is not None
+            else (f'before {stage}' if stage == 'export' else f'during {stage}')
+        )
+        try:
+            actual = sha256_file(self.source_path, stage=stage)
+        except ToolkitError as error:
+            cause = error.__cause__ or error
+            if isinstance(cause, FileNotFoundError):
+                detail: dict[str, Any] = {
+                    'sourcePath': str(self.source_path),
+                    'expectedSha256': self.source_sha256,
+                }
+                if export_receipt is not None:
+                    detail['published'] = True
+                raise EditSourceChanged(
+                    'edit.source_missing',
+                    f'{self.source_path} is missing {when}',
+                    stage=stage,
+                    detail=detail,
+                    export_receipt=export_receipt,
+                ) from cause
+            io_detail: dict[str, Any] = {'sourcePath': str(self.source_path)}
+            if export_receipt is not None:
+                io_detail['published'] = True
+                io_detail['exportReceipt'] = export_receipt
+            raise EditError(error.code, error.message, stage=stage, detail=io_detail) from cause
+        if actual != self.source_sha256:
+            drift_detail: dict[str, Any] = {
+                'sourcePath': str(self.source_path),
+                'expectedSha256': self.source_sha256,
+                'actualSha256': actual,
+            }
+            if export_receipt is not None:
+                drift_detail['published'] = True
+            raise EditSourceChanged(
+                'edit.source_changed',
+                f'{self.source_path} changed {when}',
+                stage=stage,
+                detail=drift_detail,
+                export_receipt=export_receipt,
+            )
 
     @property
     def head(self) -> dict[str, Any]:
@@ -306,17 +495,25 @@ class EditSession:
 
     def export(self) -> Path:
         """Publish the evaluated head and return the published .sb3's absolute path."""
+        self._check_source('export')
         result = self._call('export')
         self._terminal = True
         self.exported_path = Path(result['publishedPath'])
-        self._check_source()
+        receipt: dict[str, Any] = {
+            'publishedPath': str(self.exported_path),
+            'publishedSha256': result.get('publishedSha256'),
+            'publishedByteLength': result.get('publishedByteLength'),
+            'result': result,
+        }
+        self.export_receipt = receipt
+        self._check_source('export', export_receipt=receipt)
         return self.exported_path
 
     def close(self, reason: str = 'closed from python') -> dict[str, Any]:
         result = self._call('close', reason=reason)
         self._terminal = True
         self._bridge.wait_exit()
-        self._check_source()
+        self._check_source('close', export_receipt=self.export_receipt)
         return result
 
     def shutdown(self) -> None:
@@ -326,18 +523,37 @@ class EditSession:
                 self._bridge.call('shutdown', {}, self.timeout_s)
             except EditError:
                 self._bridge.kill()
-                return
+                raise
         self._bridge.wait_exit()
 
     def __enter__(self) -> 'EditSession':
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, exc_type: Any, exc: BaseException | None, traceback: Any) -> None:
+        primary: BaseException | None = exc
+        cleanup_errors: list[BaseException] = []
         try:
             if not self._terminal and self._bridge.alive:
-                self.close()
+                try:
+                    self.close()
+                except Exception as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        cleanup_errors.append(error)
         finally:
-            self.shutdown()
+            try:
+                self.shutdown()
+            except Exception as error:
+                self._bridge.kill()
+                if primary is None:
+                    primary = error
+                else:
+                    cleanup_errors.append(error)
+        if primary is not None and cleanup_errors:
+            _attach_cleanup_errors(primary, cleanup_errors)
+        if exc is None and primary is not None:
+            raise primary
 
 
 def _main(argv: list[str] | None = None) -> int:

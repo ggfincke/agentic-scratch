@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import shutil
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -87,14 +88,24 @@ def node_executable() -> str:
     return found
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, stage: str | None = None) -> str:
     digest = hashlib.sha256()
     try:
-        with open(path, 'rb') as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+        flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        with open(path, 'rb', opener=lambda name, mode: os.open(name, mode | flags)) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError('expected a regular file')
+            remaining = info.st_size
+            if remaining > 512 * 1024 * 1024:
+                raise OSError('project exceeds the 512 MiB archive ceiling')
+            for chunk in iter(lambda: handle.read(min(remaining + 1, 1024 * 1024)), b''):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise OSError('project grew while hashing')
                 digest.update(chunk)
     except OSError as error:
-        raise ToolkitError('io.read_failed', f'{path}: {error}') from error
+        raise ToolkitError('io.read_failed', f'{path}: {error}', stage=stage) from error
     return digest.hexdigest()
 
 
@@ -131,10 +142,13 @@ class _StderrTail:
         self._thread.start()
 
     def _drain(self, stream: Any) -> None:
-        for chunk in iter(lambda: stream.read1(64 * 1024), b''):
-            with self._lock:
-                self._buffer += chunk
-                del self._buffer[: max(0, len(self._buffer) - STDERR_TAIL_BYTES)]
+        try:
+            for chunk in iter(lambda: stream.read1(64 * 1024), b''):
+                with self._lock:
+                    self._buffer += chunk
+                    del self._buffer[: max(0, len(self._buffer) - STDERR_TAIL_BYTES)]
+        except (OSError, ValueError):
+            return
 
     def text(self) -> str:
         with self._lock:
@@ -147,7 +161,11 @@ class _StderrTail:
 def _read_lines(stream: Any, sink: 'queue.Queue[bytes | None]') -> None:
     # one bounded line per put; an overlong line arrives w/o its newline & ends the reader
     while True:
-        line = stream.readline(MAX_RESPONSE_LINE_BYTES + 1)
+        try:
+            line = stream.readline(MAX_RESPONSE_LINE_BYTES + 1)
+        except (OSError, ValueError):
+            sink.put(None)
+            return
         if not line:
             sink.put(None)
             return
@@ -157,12 +175,13 @@ def _read_lines(stream: Any, sink: 'queue.Queue[bytes | None]') -> None:
             return
 
 
-def _spawn(script: str, args: list[str]) -> subprocess.Popen[bytes]:
+def _spawn(script: str, args: list[str], *, environment: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
     root = toolkit_root()
     try:
         return subprocess.Popen(
             [node_executable(), '--import', 'tsx', script, *args],
             cwd=root,
+            env=environment,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -180,20 +199,26 @@ class CliSession:
         self._process: subprocess.Popen[bytes] | None = None
         self._responses: queue.Queue[bytes | None] = queue.Queue()
         self._stderr: _StderrTail | None = None
+        self._reader: threading.Thread | None = None
         self._lock = threading.Lock()
         self._broken: ToolkitError | None = None
+        self._shutdown_done = False
 
     def start(self) -> None:
         if self._process is not None:
             return
+        environment = os.environ.copy()
+        self.profile_override = environment.get('SCRATCH_AGENT_RESOURCE_PROFILE')
         self._process = _spawn(
             CLI_SCRIPT,
             ['session', '--host-config', str(self.host_config), '--host-sha256', self.host_sha256],
+            environment=environment,
         )
         self._stderr = _StderrTail(self._process.stderr)
-        threading.Thread(
+        self._reader = threading.Thread(
             target=_read_lines, args=(self._process.stdout, self._responses), daemon=True
-        ).start()
+        )
+        self._reader.start()
 
     def stderr_tail(self) -> str:
         return self._stderr.text() if self._stderr else ''
@@ -264,17 +289,39 @@ class CliSession:
             )
         return result
 
+    def _close_pipes(self) -> None:
+        process = self._process
+        if process is None:
+            return
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def kill(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            self._process.kill()
-            self._process.wait()
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if self._reader:
+            self._reader.join(1.0)
+        if self._stderr:
+            self._stderr.join(1.0)
+        self._close_pipes()
 
     def shutdown(self) -> int | None:
         """End stdin, wait out the cli's own cleanup, then kill; a nonzero exit raises."""
         process = self._process
-        if process is None:
+        if process is None or self._shutdown_done:
             return None
         with self._lock:
+            if self._shutdown_done:
+                return None
+            self._shutdown_done = True
             try:
                 if process.stdin and not process.stdin.closed:
                     process.stdin.close()
@@ -284,16 +331,16 @@ class CliSession:
                 code = process.wait(SHUTDOWN_SECONDS)
             except subprocess.TimeoutExpired:
                 self.kill()
-                code = process.returncode
-                if self._stderr:
-                    self._stderr.join(1.0)
                 raise ToolkitError(
                     'transport.shutdown_timeout',
                     f'authoring session did not exit within {SHUTDOWN_SECONDS} s',
                     stderr_tail=self.stderr_tail(),
                 ) from None
+            if self._reader:
+                self._reader.join(1.0)
             if self._stderr:
                 self._stderr.join(1.0)
+            self._close_pipes()
         if code != 0 and not self._broken:
             raise ToolkitError(
                 'transport.unclean_exit',
@@ -309,9 +356,10 @@ def run_script(
     *,
     timeout: float | None = None,
     stage: str = 'script',
+    environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run a one-shot toolkit script that prints one bounded json control line."""
-    process = _spawn(script, args)
+    process = _spawn(script, args, environment=environment)
     assert process.stdin is not None
     process.stdin.close()
     stderr = _StderrTail(process.stderr)
@@ -327,8 +375,15 @@ def run_script(
             'transport.timeout', f'{script} exceeded {timeout} s', stage=stage,
             stderr_tail=stderr.text(),
         ) from None
-    reader.join(5.0)
-    stderr.join(1.0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        reader.join(5.0)
+        stderr.join(1.0)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
     output: list[bytes] = []
     while not lines.empty() and (line := lines.get_nowait()) is not None:
         output.append(line)

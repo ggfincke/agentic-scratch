@@ -87,7 +87,7 @@ import {
   type AuthoringPublicationPreparationV2,
 } from './workspace-publication.js'
 import {
-  AUTHORING_WORKSPACE_LIMITS_V1,
+  authoringWorkspaceDefaultLimitsV1,
   HARD_AUTHORING_WORKSPACE_LIMITS_V1,
   AuthoringWorkspaceErrorV1,
   type AuthoringArtifactRefV1,
@@ -355,12 +355,13 @@ export async function createAuthoringWorkspaceServiceV1(
       `unknown resource profile ${String(profileName)}`
     )
   const profile = RESOURCE_PROFILES_V1[profileName]
+  const workspaceDefaults = authoringWorkspaceDefaultLimitsV1(profileName)
   const permissions: Permissions = {
     sourceRoots,
     evidenceRoot,
     outputRoots,
     limits: lowered(
-      AUTHORING_WORKSPACE_LIMITS_V1,
+      workspaceDefaults,
       input.limits,
       HARD_AUTHORING_WORKSPACE_LIMITS_V1
     ),
@@ -961,13 +962,50 @@ export class AuthoringWorkspaceServiceV1
     })
   }
 
+  // check the same retained bytes even when an operator keeps an identical existing file
+  async verifyExport(input: {
+    workspaceId: string
+    buildId: string
+    signal?: AbortSignal
+  })
+  {
+    const workspace = await this.#workspace(input.workspaceId)
+    if (workspace.state.closed)
+      return fail('authoring.workspace_closed', 'workspace is closed')
+    if (
+      'pendingPublication' in workspace.state &&
+      workspace.state.pendingPublication !== null
+    )
+      return fail(
+        'authoring.publication_recovery_required',
+        'reconcile the pending publication first'
+      )
+    const { build, plan } = await this.#publicationInputs(
+      workspace,
+      input.buildId,
+      undefined,
+      input.signal
+    )
+    await this.#guardPlan(plan, true, input.signal)
+    return { buildId: build.buildId, candidateSha256: build.candidate.sha256 }
+  }
+
   async export(input: {
     workspaceId: string
     buildId: string
     destinationPath: string
+    expectedCandidateSha256?: string
     signal?: AbortSignal
   }): Promise<AuthoringPublicationOutcomeV1>
   {
+    if (
+      input.expectedCandidateSha256 !== undefined &&
+      !/^[0-9a-f]{64}$/u.test(input.expectedCandidateSha256)
+    )
+      return fail(
+        'authoring.invalid_identity',
+        'expectedCandidateSha256 must be a 64-character lowercase hex digest'
+      )
     return this.#mutate(
       input.workspaceId,
       input.signal,
@@ -988,11 +1026,21 @@ export class AuthoringWorkspaceServiceV1
               entry.status !== 'aborted'
           )
         if (retry)
+        {
+          if (
+            input.expectedCandidateSha256 !== undefined &&
+            retry.candidateSha256 !== input.expectedCandidateSha256
+          )
+            return fail(
+              'authoring.candidate_mismatch',
+              'retained publication candidate SHA-256 differs from expectedCandidateSha256'
+            )
           return this.#recoverPublication(
             workspace,
             retry.exportId,
             input.signal
           )
+        }
         if (workspace.state.pendingPublication !== null)
           return fail(
             'authoring.publication_recovery_required',
@@ -1014,6 +1062,14 @@ export class AuthoringWorkspaceServiceV1
             input.buildId,
             undefined,
             input.signal
+          )
+        if (
+          input.expectedCandidateSha256 !== undefined &&
+          build.candidate.sha256 !== input.expectedCandidateSha256
+        )
+          return fail(
+            'authoring.candidate_mismatch',
+            'retained build candidate SHA-256 differs from expectedCandidateSha256'
           )
         await this.#guardPlan(plan, true, input.signal)
         const destination = await authoringResolvePublicationV2(
@@ -2507,7 +2563,8 @@ export class AuthoringWorkspaceServiceV1
     const workspace = await this.#workspace(input.workspaceId)
     const discovered = await this.#discoverPublications(workspace)
     const collection = input.collection ?? 'status'
-    const limit = input.limit ?? 16
+    const limit =
+      input.limit ?? Math.min(16, this.permissions.limits.maxInspectionPageSize)
     if (
       !Number.isSafeInteger(limit) ||
       limit < 1 ||

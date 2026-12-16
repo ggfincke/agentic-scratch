@@ -9,11 +9,9 @@ import {
   ProjectIR,
   captureProjectOrderedHeadEvidence,
   computeProjectDelta,
-  type ProjectOrderedCorrespondence,
   type UidSnapshot,
 } from '@scratch-agent/ir'
 import {
-  EVALUATION_LANE_ORDER_V1,
   GREENFIELD_TEMPLATE_ID_V1,
   GREENFIELD_TEMPLATE_VERSION_V1,
   PINNED_GREENFIELD_TEMPLATE_ARTIFACT_SHA256_V1,
@@ -41,7 +39,6 @@ import {
 } from '@scratch-agent/edit'
 import {
   SEMANTICALLY_VALID_CHANGE_CONTRACT_SAMPLE,
-  activeOrderedSemanticLineages,
   applyTargetOperationV1,
   boundedDisplayStringV1,
   buildSemanticReferenceIndex,
@@ -59,7 +56,6 @@ import {
   type EditScenarioPolicyV1,
   type EditSemanticChangeContractV1,
   type MediaTargetCreationBindingDescriptorV1,
-  type LaneRequirementV1,
   type SemanticEditOperationMediaAddCostumeV1,
   type SemanticEditOperationGoalMediaAddCostumeV1,
   type SemanticEditOperationGoalTargetAddSpriteV1,
@@ -85,6 +81,10 @@ import {
   type SemanticEditGeneratedInputsV1,
   type SemanticEditHostBootstrapDescriptorV1,
 } from './harness.js'
+import {
+  headlessLaneRequirementsV1,
+  unchangedTargetCorrespondenceV1,
+} from './contract-shapes.js'
 
 interface RetainedPolicyBundleV1
 {
@@ -134,40 +134,6 @@ const CREATED_SPRITE_NAME = 'Created Actor'
 const CREATED_COSTUME_NAME = 'Added Costume'
 const BEHAVIOR_OUTPUT = 'behavior-edited.sb3'
 const MEDIA_OUTPUT = 'media-edited.sb3'
-
-function unchangedTargetCorrespondence(
-  beforeRevisionIdentity: string,
-  afterRevisionIdentity: string,
-  semanticSourceSha256: string,
-  lineage: ReturnType<typeof buildSourceLineageV1>['active']
-): ProjectOrderedCorrespondence
-{
-  const lineageIds = activeOrderedSemanticLineages(lineage, 'target', null).map(
-    (record) => record.lineageId
-  )
-  return Object.freeze({
-    beforeRevisionIdentity,
-    afterRevisionIdentity,
-    beforeSemanticSourceSha256: semanticSourceSha256,
-    afterSemanticSourceSha256: semanticSourceSha256,
-    targets: {
-      collectionKind: 'targets',
-      collectionPath: '/targets',
-      beforeCollectionPath: '/targets',
-      afterCollectionPath: '/targets',
-      ownerLineageId: null,
-      targetOwnerLineageId: null,
-      containerLineageId: null,
-      beforeLineageIds: lineageIds,
-      afterLineageIds: lineageIds,
-      members: lineageIds.map((lineageId, index) => ({
-        lineageId,
-        beforeIndex: index,
-        afterIndex: index,
-      })),
-    },
-  }) as ProjectOrderedCorrespondence
-}
 
 async function deriveBehaviorChangeFingerprint(input: {
   readonly project: ProjectIR
@@ -246,7 +212,7 @@ async function deriveBehaviorChangeFingerprint(input: {
     activeLineage: lineage,
   })
   const candidateBytes = await candidate.toSb3()
-  const correspondence = unchangedTargetCorrespondence(
+  const correspondence = unchangedTargetCorrespondenceV1(
     input.sourceArtifactSha256,
     sha256Hex(candidateBytes),
     semanticSourceSha256,
@@ -602,19 +568,6 @@ function attachPolicies(
   contract.exportRequiredPlanId = contract.evaluationPlans[0]!.planId
 }
 
-function laneRequirements(): readonly LaneRequirementV1[]
-{
-  return EVALUATION_LANE_ORDER_V1.map((lane) =>
-    lane === 'projectPreflight' || lane === 'officialHeadless'
-      ? {
-          lane,
-          disposition: 'required' as const,
-          requiredUnavailableResult: 'unavailable' as const,
-        }
-      : { lane, disposition: 'forbidden' as const }
-  )
-}
-
 function registration(
   label: string,
   contractValue: unknown
@@ -808,7 +761,7 @@ async function behaviorContract(
         required: true,
       },
     ],
-    laneRequirements: laneRequirements(),
+    laneRequirements: headlessLaneRequirementsV1(),
   }))
   const semanticChangeFingerprint = await deriveBehaviorChangeFingerprint({
     project,
@@ -1095,7 +1048,7 @@ async function mediaContract(mediaBytes: Uint8Array): Promise<{
         stateMaskIds: ['created-sprite-final-state'],
       },
     ],
-    laneRequirements: laneRequirements(),
+    laneRequirements: headlessLaneRequirementsV1(),
   }))
   const addCostumeGoal = {
     kind: 'media.addCostume' as const,

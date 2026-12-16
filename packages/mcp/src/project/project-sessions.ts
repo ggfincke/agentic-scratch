@@ -45,6 +45,10 @@ import {
   type RunIssue,
   type VmTrace,
 } from '@scratch-agent/runner'
+import {
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 
 import { McpBoundaryError } from '../transport/errors.js'
 import {
@@ -152,6 +156,9 @@ export interface ProjectSessionRegistryOptions
   maxSessions?: number
   maxRunsPerSession?: number
   artifactByteLimit?: number
+  // host-only edit grant for selected reads & edit-source assessment; absent
+  // keeps ordinary sessions at standard
+  resourceProfile?: ResourceProfileNameV1
 }
 
 export interface ProjectOpenResult
@@ -303,9 +310,9 @@ function positiveLimit(
   return result
 }
 
-function byteLimit(value: number | undefined): number
+function byteLimit(value: number | undefined, fallback: number): number
 {
-  const result = value ?? DEFAULT_PROJECT_ARTIFACT_BYTES
+  const result = value ?? fallback
   if (!Number.isSafeInteger(result) || result < 1)
   {
     throw new McpBoundaryError(
@@ -491,6 +498,8 @@ export class ProjectSessionRegistry
   private readonly maxSessions: number
   private readonly maxRunsPerSession: number
   private readonly artifactByteLimit: number
+  private readonly resourceProfile: ResourceProfileNameV1 | undefined
+  private readonly inputByteLimit: number
   private resourceCollectionVersion = 1
   private startingCount = 0
 
@@ -512,7 +521,22 @@ export class ProjectSessionRegistry
       HARD_MAX_PROJECT_RUNS,
       'maxRunsPerSession'
     )
-    this.artifactByteLimit = byteLimit(options.artifactByteLimit)
+    this.resourceProfile =
+      options.resourceProfile === undefined
+        ? undefined
+        : resourceProfileV1(options.resourceProfile).name
+    this.inputByteLimit =
+      this.resourceProfile === undefined
+        ? MAX_INPUT_BYTES
+        : resourceProfileV1(this.resourceProfile).archiveDefaults
+            .maxCompressedBytes
+    // the retained input copy is charged here, so a larger grant widens the
+    // default by exactly its extra input bytes
+    this.artifactByteLimit = byteLimit(
+      options.artifactByteLimit,
+      DEFAULT_PROJECT_ARTIFACT_BYTES +
+        Math.max(0, this.inputByteLimit - MAX_INPUT_BYTES)
+    )
   }
 
   limits()
@@ -550,11 +574,15 @@ export class ProjectSessionRegistry
         ? readPublishedProjectInputV1(
             this.paths,
             publicationClaim.canonicalPath,
-            publicationClaim
+            publicationClaim,
+            this.inputByteLimit
           )
-        : readSelectedInput(this.paths, inputPath)
+        : readSelectedInput(this.paths, inputPath, this.inputByteLimit)
       const editSourceAssessment = await inspectSemanticEditArtifact(
-        selected.bytes
+        selected.bytes,
+        this.resourceProfile === undefined
+          ? {}
+          : { resourceProfile: this.resourceProfile }
       )
       const inspection =
         editSourceAssessment.admission === null
@@ -701,7 +729,8 @@ export class ProjectSessionRegistry
     {
       const recheck = recheckSelectedInputProvenanceV1(
         this.paths,
-        record.sourceProvenance
+        record.sourceProvenance,
+        this.inputByteLimit
       )
       if (!recheck.ok)
       {
@@ -716,7 +745,8 @@ export class ProjectSessionRegistry
       const leaseEvidence = recheckSelectedInputLeaseEvidenceV1(
         this.paths,
         record.sourceProvenance,
-        bytes
+        bytes,
+        this.inputByteLimit
       )
       const lease: EditSourceLeaseV1 = Object.freeze({
         leaseId: `edit-source-lease-${randomUUID()}`,
@@ -729,7 +759,11 @@ export class ProjectSessionRegistry
         semanticSourceSha256: assessment.semanticSourceSha256,
         hostEvidenceSha256: leaseEvidence.hostEvidenceSha256,
         recheck: () =>
-          recheckSelectedInputProvenanceV1(this.paths, record.sourceProvenance),
+          recheckSelectedInputProvenanceV1(
+            this.paths,
+            record.sourceProvenance,
+            this.inputByteLimit
+          ),
       })
       return await use(lease)
     }
@@ -844,7 +878,7 @@ export class ProjectSessionRegistry
       !LOWERCASE_SHA256_PATTERN.test(input.sha256) ||
       !Number.isSafeInteger(input.byteLength) ||
       input.byteLength < 1 ||
-      input.byteLength > MAX_INPUT_BYTES
+      input.byteLength > this.inputByteLimit
     )
     {
       throw new McpBoundaryError(

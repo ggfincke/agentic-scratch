@@ -23,6 +23,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import {
+  editArtifactStoreQuotaV1,
   GREENFIELD_TEMPLATE_ID_V1,
   GREENFIELD_TEMPLATE_VERSION_V1,
   PINNED_GREENFIELD_TEMPLATE_ARTIFACT_SHA256_V1,
@@ -143,7 +144,6 @@ const ACCEPTED_EVIDENCE_PREFIX = 'evidence/'
 const MINIMUM_REGISTRATION_POLICIES = 3
 const MAXIMUM_REGISTRATION_POLICIES = 16
 const EDIT_ARTIFACT_STORE_DIRECTORY = 'edit-artifacts'
-const EDIT_ARTIFACT_STORE_MAX_ENTRIES = 100_000
 
 interface BootstrapContractV1
 {
@@ -901,19 +901,6 @@ async function reopenEditArtifactStore(
     expectedOwnershipSha256: capability.ownershipSha256,
     ...quota,
   })
-}
-
-// the frozen store quota is the host profile's phase 8 server & session table
-function editArtifactStoreQuotaV1(
-  resourceProfile: ResourceProfileNameV1 | undefined
-)
-{
-  const policy = editResourceProfileV1(resourceProfile).resourcePolicy
-  return {
-    maxBytes: policy.editProjectArtifactBytesPerServer,
-    maxEntryBytes: policy.editArtifactBytesPerSession,
-    maxEntries: EDIT_ARTIFACT_STORE_MAX_ENTRIES,
-  }
 }
 
 function fixtureEvaluationPorts(
@@ -2496,7 +2483,10 @@ export async function createProductionEditMcpServerFromEnvironmentV1(
     outputLexicalRoot: roots.output.lexicalRoot,
     artifactLexicalRoot: roots.readableArtifact.lexicalRoot,
   })
-  const projects = new ProjectSessionRegistry(paths)
+  const projects = new ProjectSessionRegistry(
+    paths,
+    resourceProfile === undefined ? {} : { resourceProfile }
+  )
   const audit = await createAuditJournal({
     privateRoot: roots.editPrivate.canonicalRoot,
     identity,

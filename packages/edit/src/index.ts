@@ -428,6 +428,7 @@ export interface EditSessionLifecycleV1
     readonly toolName: string
     readonly requestId: string
     readonly principalSha256: string
+    readonly transportRequest?: unknown
   }): EditIdempotentOutcomeProjectionV1 | null
   eventIdentityV1(
     eventSha256: string
@@ -652,6 +653,7 @@ class EditSessionLifecycleFacadeV1 implements EditSessionLifecycleV1
     readonly toolName: string
     readonly requestId: string
     readonly principalSha256: string
+    readonly transportRequest?: unknown
   }): EditIdempotentOutcomeProjectionV1 | null
   {
     return this.#session.lookupIdempotentOutcomeV1(input)
@@ -996,6 +998,7 @@ export interface ReplayEditSessionResultV1
   readonly verifiedCertificateCount: number
   readonly verifiedExportCount: number
   readonly publishedSha256: string | null
+  readonly publishedByteLength: number | null
   readonly exportReceiptSha256: string | null
   readonly reconstructedExternalObservations: number
   readonly reportComplete: boolean

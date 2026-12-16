@@ -4,6 +4,7 @@
 import dataclasses
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -97,6 +98,7 @@ def inspect_sb3(
     report_dir: 'Path | str',
     baseline: 'Path | str | None' = None,
     host_config: 'Path | str | HostLayout | None' = None,
+    _environment: dict[str, str] | None = None,
     max_lines: int = 400,
     timeout: float | None = None,
 ) -> Inspection:
@@ -109,17 +111,18 @@ def inspect_sb3(
     directory = directory.resolve()
     args = ['--input', str(source), '--report-dir', str(directory)]
     if host_config is not None:
-        from .build import HostLayout
+        from .build import HostLayout, MAX_HOST_CONFIG_BYTES, _read_regular_nofollow
 
         if isinstance(host_config, HostLayout):
             config, digest = host_config.host_config, host_config.host_sha256
         else:
-            config = Path(host_config).expanduser().resolve(strict=True)
-            digest = sha256_file(config)
+            config = Path(host_config).expanduser().absolute()
+            data = _read_regular_nofollow(config, MAX_HOST_CONFIG_BYTES, 'layout.host_config_too_large', stage='inspect')
+            digest = hashlib.sha256(data).hexdigest()
         args += ['--host-config', str(config), '--host-sha256', digest]
     if baseline is not None:
         args += ['--baseline', str(_sb3(baseline, 'baseline'))]
-    control = run_script(INSPECT_SCRIPT, args, timeout=timeout, stage='inspect')
+    control = run_script(INSPECT_SCRIPT, args, timeout=timeout, stage='inspect', environment=_environment)
     report = _load_report(control, directory, source)
     try:
         shown, omitted = _budgeted(report['scratchblocks']['targets'], max_lines)
@@ -165,8 +168,14 @@ def inspect_artifact(
 ) -> Inspection:
     """Inspect a built artifact & attach its retained complete authoring diff."""
     baseline_path = getattr(baseline, 'path', baseline)
+    # bind inspection to the environment used to launch the build, including an absent override
+    environment = os.environ.copy()
+    environment.pop('SCRATCH_AGENT_RESOURCE_PROFILE', None)
+    if artifact.session.profile_override is not None:
+        environment['SCRATCH_AGENT_RESOURCE_PROFILE'] = artifact.session.profile_override
     inspection = inspect_sb3(
         artifact.path,
+        _environment=environment,
         report_dir=artifact.session.layout.inspection_root,
         baseline=baseline_path,
         host_config=artifact.session.layout,

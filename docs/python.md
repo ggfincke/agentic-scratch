@@ -373,13 +373,16 @@ layout = layout_from_host_config(
 `default_host_layout(manifest_path)` creates a zero-config local layout beside
 `<dir>/scratch-workspace.json`.
 
-| Role               | Path                                                                                                                       |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| Source root        | `<dir>`                                                                                                                    |
-| Host config        | `<dir>/.scratch-agent/host-config.json` (created `0600` with `O_EXCL` and `O_NOFOLLOW`; existing file is reused unchanged) |
-| Evidence root      | `<dir>/.scratch-agent/evidence`                                                                                            |
-| Inspection reports | `<dir>/.scratch-agent/evidence-inspections` (always beside, never inside, the retention-managed evidence root)             |
-| Output root        | `<dir>/build`                                                                                                              |
+| Role               | Path                                                                                                                                 |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Source root        | `<dir>`                                                                                                                              |
+| Host config        | `<dir>/.scratch-agent/host-config.json` (created `0600` with `O_EXCL` and `O_NOFOLLOW`; reuse requires matching default permissions) |
+| Evidence root      | `<dir>/.scratch-agent/evidence`                                                                                                      |
+| Inspection reports | `<dir>/.scratch-agent/evidence-inspections` (always beside, never inside, the retention-managed evidence root)                       |
+| Output root        | `<dir>/build`                                                                                                                        |
+
+Pass `host_config` explicitly for custom permissions or a custom decoder.
+A workspace cannot grant itself additional access through its local config.
 
 Operator configs follow `AuthoringHostConfigurationV1` (`schemaVersion: 1`,
 `permissions`, and optional top-level `resourceProfile`). `permissions` grants
@@ -409,6 +412,18 @@ manifests and requests can never select or raise a profile.
 | `standard`      | Standard defaults (unchanged) | `HARD_EDIT_ADMISSION_LIMITS` and `HARD_SB3_LIMITS` (512 MiB `.sb3`, 128 MiB `project.json`, 1 GiB assets, 150,000 items per list) |
 | `large-project` | Equal to its ceilings         | `HARD_*` with 10M scalar slots, 2 GiB decoded RGBA, 256 MiB project JSON, 1M blocks, 2M indexed records and 32M JSON nodes        |
 | `compact-media` | Equal to its ceilings         | `HARD_*` with `maxPngDecodedRgbaBytes` 4,294,967,292 and `maxPngReferencePixels` 1,073,741,823                                    |
+
+Both elevated profiles use the hard workspace source limits and an 8 GiB
+retention budget by default to cover worker
+reservations. A lower operator limit still applies and can prevent preparation.
+The standard profile retains its 1 GiB default. The host config and
+`SCRATCH_AGENT_RESOURCE_PROFILE` must agree if both select a profile. Build
+and inspection reject unknown names and conflicting selections.
+
+Python edit scenarios use the selected observation ceiling and the reserved
+evaluation matrix. Standard permits 25,000 items per list and 250,000 scalar
+slots. Elevated profiles permit 150,000 items per list. The snapshot and
+trace byte limits can bind first.
 
 The elevated profiles allow ten minutes to load and prepare a browser project.
 The two-minute scenario deadline starts once the browser is ready. Standard
@@ -475,7 +490,8 @@ plans, collection paging, or export recovery.
   all declared runtime targets.
 - `export(build_id: str, name: str, *, expected_sha256: str) -> Export` resolves
   `name` safely under `output_root` (relative `.sb3` paths only, refusing `..`
-  and symlinks). If the destination already exists with identical bytes and no
+  and symlinks). The retained build must be accepted and match
+  `expected_sha256`. If the destination already exists with identical bytes and no
   pending publication, it returns `Export(..., preserved=True)` without
   overwriting. If differing bytes exist, it raises
   `ToolkitError('export.destination_exists')`. If the toolkit reports
@@ -638,10 +654,10 @@ Current semantic-edit limitations
 - `edit_inspect` responses are capped at 65,536 bytes by the host and 2,000 rows
   by the bridge (`python.inspect_too_large`). Large projects should narrow the
   query (for example `inspect('targets')` instead of `inspect('summary')`).
-- Due to the production host's receipt-free output check, `inspect()` and
-  `preview()` are only accepted at revision 0 (before the first `apply()`).
-  `checkpoint()`, `undo()`, `rollback()`, `evaluate()`, `export()`, and
-  `close()` remain available after apply.
+- After `apply()`, `inspect()` reads the current revision. Obtain fresh handles
+  when the head changes. To verify retained evidence from the command line,
+  use `npm run semantic-edit-replay -- --run /absolute/run --resource-profile large-project`
+  with the profile used to open the edit. Omitting the flag selects `standard`.
 - Unclosed sessions cannot be resumed across hosts. After an interruption, read
   retained state with `EditSession.report(session_root)` and open a fresh
   `session_root` to retry.

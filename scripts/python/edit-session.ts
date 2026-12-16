@@ -99,7 +99,8 @@ const STATE_FILE = 'bridge-state.json'
 const EDIT_ARTIFACT_STORE_DIRECTORY = 'edit-artifacts'
 const MAX_STATE_BYTES = 4 * 1024 * 1024
 const MAX_INSPECT_ROWS = 2000
-const PAGE_SIZE = 50
+// leave room for retained evidence ids on post-apply pages under the 64 KiB MCP cap
+const PAGE_SIZE = 16
 
 function record(value: unknown, label: string): Record<string, unknown>
 {
@@ -511,6 +512,40 @@ export class PythonEditSessionV1
       ? (await replaySemanticEditRunV1({ runRoot: storeRoot, resourceProfile }))
           .report
       : null
+    let exported = state.exported
+    const retained = replay?.sessions.find(
+      (session) => session.sessionId === state.sessionId
+    )
+    // a host may have committed the receipt just before the bridge died
+    if (
+      !exported &&
+      retained?.matched &&
+      retained.state === 'closed-exported' &&
+      retained.exports === 1 &&
+      retained.exportReceiptSha256 &&
+      retained.publishedSha256 === state.head.candidateSha256 &&
+      retained.publishedByteLength !== null &&
+      basename(state.outputBasename) === state.outputBasename
+    )
+    {
+      const sha256 = retained.publishedSha256
+      try
+      {
+        const path = publishedPath(
+          join(root, state.runId, 'roots/output'),
+          state.outputBasename,
+          {
+            sha256,
+            byteLength: retained.publishedByteLength,
+          }
+        )
+        exported = { path, sha256 }
+      }
+      catch
+      {
+        // the retained receipt still reports publication when the file was subsequently moved
+      }
+    }
     return {
       sessionId: state.sessionId,
       runRoot: join(root, state.runId),
@@ -518,7 +553,7 @@ export class PythonEditSessionV1
       sourceSha256: state.sourceSha256,
       outputBasename: state.outputBasename,
       lastKnownHead: state.head,
-      exported: state.exported,
+      exported,
       replay,
     }
   }
@@ -584,9 +619,14 @@ export class PythonEditSessionV1
     return expectedHead(this.#state.sessionId, this.#state.head)
   }
 
-  #advance(data: SuccessData, label: string): void
+  // a revision change also clears any certificate in the same state write, so
+  // no intermediate state pairs the new head w/ the old certificate
+  #advance(data: SuccessData, label: string, revisionChange: boolean): void
   {
-    this.#persist({ head: headFromIdentity(data.identity, label) })
+    this.#persist({
+      head: headFromIdentity(data.identity, label),
+      ...(revisionChange ? { certificateSha256: null } : {}),
+    })
   }
 
   describe(): Record<string, unknown>
@@ -695,32 +735,44 @@ export class PythonEditSessionV1
     return { header, items }
   }
 
+  // follows the target cursor under the same expected head until the contracted
+  // ordinal appears, since a page holds at most PAGE_SIZE rows & fewer when the
+  // response byte cap shortens it
   async #targetHandle(): Promise<Record<string, unknown>>
   {
-    const data = editData(
-      (
-        await labelHostFailure(
-          'edit_inspect targets',
-          this.#live.callEdit('edit_inspect', {
-            schemaVersion: 1,
-            revisionSelection: 'currentHead',
-            ...this.#expected(),
-            issueHandles: true,
-            query: { kind: 'targets' },
-            page: { pageSize: PAGE_SIZE },
-          })
-        )
-      ).result,
-      'edit_inspect'
-    )
-    const items = record(data.collection, 'target collection').items
-    const target = (items as Record<string, unknown>[]).find(
-      (item) =>
-        item.itemKind === 'entity' &&
-        item.entityKind === 'target' &&
-        record(item.location ?? {}, 'target location')
-          .serializedTargetOrdinal === this.#state.contract.targetOrdinal
-    )
+    let target: Record<string, unknown> | undefined
+    let cursor: string | undefined
+    do
+    {
+      const data = editData(
+        (
+          await labelHostFailure(
+            'edit_inspect targets',
+            this.#live.callEdit('edit_inspect', {
+              schemaVersion: 1,
+              revisionSelection: 'currentHead',
+              ...this.#expected(),
+              issueHandles: true,
+              query: { kind: 'targets' },
+              page: { pageSize: PAGE_SIZE, ...(cursor ? { cursor } : {}) },
+            })
+          )
+        ).result,
+        'edit_inspect'
+      )
+      const collection = record(data.collection, 'target collection')
+      target = (collection.items as Record<string, unknown>[]).find(
+        (item) =>
+          item.itemKind === 'entity' &&
+          item.entityKind === 'target' &&
+          record(item.location ?? {}, 'target location')
+            .serializedTargetOrdinal === this.#state.contract.targetOrdinal
+      )
+      cursor =
+        typeof collection.nextCursor === 'string'
+          ? collection.nextCursor
+          : undefined
+    } while (target === undefined && cursor)
     if (
       !target ||
       typeof target.handle !== 'string' ||
@@ -836,8 +888,7 @@ export class PythonEditSessionV1
       'edit_apply'
     )
     this.#lastPreview = null
-    this.#advance(data, 'edit_apply')
-    this.#persist({ certificateSha256: null })
+    this.#advance(data, 'edit_apply', true)
     return data
   }
 
@@ -855,7 +906,7 @@ export class PythonEditSessionV1
       ).result,
       'edit_checkpoint'
     )
-    this.#advance(data, 'edit_checkpoint')
+    this.#advance(data, 'edit_checkpoint', false)
     return data
   }
 
@@ -872,8 +923,7 @@ export class PythonEditSessionV1
       ).result,
       'edit_undo'
     )
-    this.#advance(data, 'edit_undo')
-    this.#persist({ certificateSha256: null })
+    this.#advance(data, 'edit_undo', true)
     return data
   }
 
@@ -903,8 +953,7 @@ export class PythonEditSessionV1
       ).result,
       'edit_rollback'
     )
-    this.#advance(data, 'edit_rollback')
-    this.#persist({ certificateSha256: null })
+    this.#advance(data, 'edit_rollback', true)
     return data
   }
 
@@ -954,6 +1003,7 @@ export class PythonEditSessionV1
       ).result,
       'edit_export'
     )
+    this.#terminal = true
     const published = {
       sha256: String(data.publishedSha256),
       byteLength: Number(data.publishedByteLength),
@@ -963,7 +1013,6 @@ export class PythonEditSessionV1
       this.#state.outputBasename,
       published
     )
-    this.#terminal = true
     this.#persist({ exported: { path, sha256: published.sha256 } })
     return { ...data, publishedPath: path }
   }

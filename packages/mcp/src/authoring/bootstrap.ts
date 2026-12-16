@@ -6,7 +6,10 @@ import { createProductionEditMcpServerFromEnvironmentV1 } from '../edit/edit-boo
 import { productionEditProfileAuthoritySha256V1 } from '../edit/edit-tools.js'
 import { EDIT_STATEFUL_RESPONSE_PROJECTOR_VERSION_V1 } from '../edit/edit-host.js'
 import { WorkbenchCallAuditV1 } from './audit.js'
-import { readAuthoringHostConfigurationV1 } from './config.js'
+import {
+  readAuthoringHostConfigurationV1,
+  resolveAuthoringResourceProfileV1,
+} from './config.js'
 import { createAuthoringToolHostV1 } from './service-host.js'
 import { nativeAdmissionBudgetFromEnvironmentV1 } from '../transport/native-admission-budget.js'
 
@@ -27,9 +30,13 @@ export async function createAuthoringMcpServerFromEnvironmentV1(
       'authoring MCP requires an operator workbench configuration and its pinned SHA-256'
     )
   const { configuration } = await readAuthoringHostConfigurationV1(path, sha256)
+  const resourceProfile = resolveAuthoringResourceProfileV1(
+    configuration.resourceProfile,
+    environment
+  )
   const service = await createAuthoringWorkspaceServiceV1({
     permissions: configuration.permissions,
-    resourceProfile: configuration.resourceProfile,
+    resourceProfile,
   })
   const audit = await WorkbenchCallAuditV1.create(
     configuration.permissions.evidenceRoot,
@@ -40,7 +47,7 @@ export async function createAuthoringMcpServerFromEnvironmentV1(
   )
   return createProductionEditMcpServerFromEnvironmentV1(environment, {
     host: createAuthoringToolHostV1(service),
-    resourceProfile: configuration.resourceProfile,
+    resourceProfile,
     audit,
     nativeAdmissionBudget,
   })

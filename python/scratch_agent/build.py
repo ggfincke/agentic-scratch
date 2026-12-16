@@ -1,10 +1,12 @@
 # python/scratch_agent/build.py
 # build a scratch-workspace.json through the toolkit authoring session & hand back its retained artifact
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ COLLECTIONS = frozenset({
 })
 WORKSPACE_ID = re.compile(r'authoring-[a-f0-9]{32}')
 BUILD_ID = re.compile(r'build-[a-f0-9]{32}')
+SHA256_HEX = re.compile(r'[a-f0-9]{64}')
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,38 @@ def _manifest(manifest_path: Path | str) -> Path:
     return path
 
 
+def _read_regular_nofollow(
+    path: Path,
+    maximum: int,
+    size_code: str,
+    *,
+    stage: str | None = None,
+) -> bytes:
+    if path.is_symlink():
+        raise ToolkitError('layout.unsafe_path', f'{path} is a symlink', stage=stage)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ToolkitError('layout.unsafe_path', f'{path} is a symlink', stage=stage) from error
+        raise ToolkitError('io.read_failed', f'{path}: {error}', stage=stage) from error
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ToolkitError('layout.unsafe_path', f'{path} is not a regular file', stage=stage)
+        with os.fdopen(descriptor, 'rb') as handle:
+            descriptor = -1
+            data = handle.read(maximum + 1)
+    except OSError as error:
+        raise ToolkitError('io.read_failed', f'{path}: {error}', stage=stage) from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(data) > maximum:
+        raise ToolkitError(size_code, f'{path} exceeds {maximum} bytes', stage=stage)
+    return data
+
+
 def layout_from_host_config(
     host_config: Path | str,
     manifest_path: Path | str,
@@ -70,11 +105,14 @@ def layout_from_host_config(
 ) -> HostLayout:
     """Pin an operator-owned host config & check the manifest & output root fall inside its grants."""
     manifest = _manifest(manifest_path)
+    raw_config = Path(host_config).expanduser()
+    if raw_config.is_symlink():
+        raise ToolkitError('layout.unsafe_path', f'{raw_config} is a symlink')
     try:
-        config = Path(host_config).expanduser().resolve(strict=True)
+        config = raw_config.resolve(strict=True)
     except OSError as error:
         raise ToolkitError('layout.host_config_missing', str(error)) from error
-    data = read_bounded(config, MAX_HOST_CONFIG_BYTES, 'layout.host_config_too_large')
+    data = _read_regular_nofollow(config, MAX_HOST_CONFIG_BYTES, 'layout.host_config_too_large')
     try:
         permissions = json.loads(data)['permissions']
         sources = tuple(Path(root) for root in permissions['sourceRoots'])
@@ -110,7 +148,8 @@ def layout_from_host_config(
 def default_host_layout(manifest_path: Path | str) -> HostLayout:
     """Grant the manifest's directory as the sole source root w/ private state under `.scratch-agent/`.
 
-    An existing `.scratch-agent/host-config.json` is reused unchanged, so an operator may edit it.
+    Reuses an existing `.scratch-agent/host-config.json` only when it matches the synthesized defaults;
+    pass `host_config` explicitly to customize grants.
     """
     manifest = _manifest(manifest_path)
     directory = manifest.parent
@@ -118,6 +157,8 @@ def default_host_layout(manifest_path: Path | str) -> HostLayout:
     evidence = _real_directory(state / 'evidence')
     output = _real_directory(directory / OUTPUT_DIRECTORY)
     config = state / 'host-config.json'
+    if config.is_symlink():
+        raise ToolkitError('layout.unsafe_path', f'{config} is a symlink')
     payload = {
         'schemaVersion': 1,
         'permissions': {
@@ -126,16 +167,36 @@ def default_host_layout(manifest_path: Path | str) -> HostLayout:
             'outputRoots': [str(output)],
         },
     }
+    expected = (json.dumps(payload, indent=2) + '\n').encode('utf-8')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        descriptor = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        descriptor = os.open(config, flags, 0o600)
     except FileExistsError:
         pass
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ToolkitError('layout.unsafe_path', f'{config} is a symlink') from error
+        raise ToolkitError('layout.host_config_invalid', f'{config}: {error}') from error
     else:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            handle.write(json.dumps(payload, indent=2) + '\n')
-    if config.is_symlink():
-        raise ToolkitError('layout.unsafe_path', f'{config} is a symlink')
-    return layout_from_host_config(config, manifest)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(expected)
+    actual = _read_regular_nofollow(config, MAX_HOST_CONFIG_BYTES, 'layout.host_config_too_large')
+    if config.resolve() != config:
+        raise ToolkitError('layout.unsafe_path', f'{config} does not resolve to itself')
+    if actual != expected:
+        raise ToolkitError(
+            'layout.implicit_config_altered',
+            f'{config} differs from synthesized default grants; pass host_config explicitly to customize',
+        )
+    return HostLayout(
+        manifest_path=manifest,
+        host_config=config,
+        host_sha256=hashlib.sha256(actual).hexdigest(),
+        source_roots=(directory,),
+        evidence_root=evidence,
+        output_root=output,
+        inspection_root=evidence.parent / f'{evidence.name}-inspections',
+    )
 
 
 def _safe_name(name: str) -> tuple[str, ...]:
@@ -220,16 +281,24 @@ class Artifact:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        _close_quietly_if_failing(self.session, exc_type)
+        _close_quietly_if_failing(self.session, exc)
 
 
-def _close_quietly_if_failing(session: 'AuthoringSession', exc_type: Any) -> None:
+def _close_quietly_if_failing(session: 'AuthoringSession', exc: BaseException | None) -> None:
     # a close failure after another failure must not mask the original one
     try:
         session.close()
-    except ToolkitError:
-        if exc_type is None:
+    except Exception as cleanup_error:
+        if exc is None:
             raise
+        exc.add_note(f'cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}')
+        if isinstance(exc, ToolkitError):
+            entry = (
+                cleanup_error.to_dict()
+                if isinstance(cleanup_error, ToolkitError)
+                else {'type': type(cleanup_error).__name__, 'message': str(cleanup_error)}
+            )
+            exc.detail.setdefault('cleanupErrors', []).append(entry)
 
 
 def _require(result: dict[str, Any], stage: str, *names: str) -> None:
@@ -272,11 +341,15 @@ class AuthoringSession:
         self._closed = False
 
     def __enter__(self) -> 'AuthoringSession':
-        self.open()
+        try:
+            self.open()
+        except BaseException as error:
+            _close_quietly_if_failing(self, error)
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        _close_quietly_if_failing(self, exc_type)
+        _close_quietly_if_failing(self, exc)
 
     def _call(self, stage: str, **options: str) -> dict[str, Any]:
         if self._closed:
@@ -284,6 +357,10 @@ class AuthoringSession:
         if self._cli is None:
             self._cli = CliSession(self.layout.host_config, self.layout.host_sha256)
         return self._cli.request(stage, timeout=self.timeout, **options)
+
+    @property
+    def profile_override(self) -> str | None:
+        return self._cli.profile_override if self._cli is not None else None
 
     def _bound(self, stage: str, **options: str) -> dict[str, Any]:
         # * always name the workspace: given a manifest instead, the cli opens a second workspace
@@ -359,13 +436,43 @@ class AuthoringSession:
             raise ToolkitError('export.unsafe_name', f'{name!r} escapes {root}', stage='export')
         return parent / parts[-1]
 
+    def _check_export_pending(self, build_id: str, expected_sha256: str) -> bool:
+        if not isinstance(build_id, str) or not BUILD_ID.fullmatch(build_id):
+            raise ToolkitError(
+                'export.invalid_build', f'invalid build identity {build_id!r}', stage='export'
+            )
+        if not isinstance(expected_sha256, str) or not SHA256_HEX.fullmatch(expected_sha256):
+            raise ToolkitError(
+                'export.invalid_digest',
+                'expected_sha256 must be a 64-character lowercase hex digest',
+                stage='export',
+            )
+        status = self.inspect_collection('status')['items'][0]
+        if status.get('pendingPublication') is not None:
+            return True
+        try:
+            verified = self._bound('verify-export', build=build_id)
+        except ToolkitError as error:
+            code = error.detail.get('code')
+            if code in {'authoring.build_unavailable', 'authoring.evaluation_required', 'authoring.workspace_closed'}:
+                raise ToolkitError(code, error.message, stage='export', detail=error.detail) from error
+            raise
+        if verified.get('buildId') != build_id or verified.get('candidateSha256') != expected_sha256:
+            raise ToolkitError(
+                'export.candidate_mismatch', f'{build_id} candidate hash differs from expected_sha256',
+                stage='export', detail=verified,
+            )
+        return False
+
     def export(self, build_id: str, name: str, *, expected_sha256: str) -> Export:
         """Publish an accepted build; an identical existing file is kept, any other refuses."""
+        _safe_name(name)
+        pending = self._check_export_pending(build_id, expected_sha256)
         destination = self.destination(name)
         if destination.is_symlink() or (destination.exists() and not destination.is_file()):
-            raise ToolkitError('export.destination_exists', f'{destination} is not a regular file')
+            raise ToolkitError('export.destination_exists', f'{destination} is not a regular file', stage='export')
         if destination.exists():
-            held = sha256_file(destination)
+            held = sha256_file(destination, stage='export')
             if held != expected_sha256:
                 raise ToolkitError(
                     'export.destination_exists',
@@ -374,10 +481,14 @@ class AuthoringSession:
                     detail={'sha256': held},
                 )
             # a pending publication may be this very file; the toolkit's retry path reconciles it
-            status = self.inspect_collection('status')['items'][0]
-            if status.get('pendingPublication') is None:
+            if not pending:
                 return Export(destination, held, destination.stat().st_size, None, 'complete', True, {})
-        exported = self._bound('export', build=build_id, output=str(destination))
+        exported = self._bound(
+            'export',
+            build=build_id,
+            output=str(destination),
+            **{'expected-sha256': expected_sha256},
+        )
         if exported.get('status') == 'recovery-required' and exported.get('recoverable'):
             exported = self.recover(str(exported.get('exportId')))
         if exported.get('status') != 'complete' or exported.get('candidateSha256') != expected_sha256:
@@ -385,9 +496,9 @@ class AuthoringSession:
                 'export.incomplete', f'export status is {exported.get("status")}',
                 stage='export', detail=exported,
             )
-        actual = sha256_file(destination)
+        actual = sha256_file(destination, stage='export')
         if actual != expected_sha256:
-            raise ToolkitError('export.bytes_changed', f'{destination} differs from the build')
+            raise ToolkitError('export.bytes_changed', f'{destination} differs from the build', stage='export')
         return Export(
             destination, actual, destination.stat().st_size,
             exported.get('exportId'), 'complete', False, exported,
@@ -485,5 +596,5 @@ def build_workspace(
         session.open()
         return session.build()
     except BaseException as error:
-        _close_quietly_if_failing(session, type(error))
+        _close_quietly_if_failing(session, error)
         raise

@@ -13,6 +13,7 @@ import {
   deriveEditProductionExternalRequestsV1,
   lowerEditScenarioPolicyV1,
   rederiveEditProductionDeterministicV1,
+  editAdmissionProfileSha256V1,
   inspectSemanticEditArtifact,
   reserveEditEvaluationMatrixV1,
   wrapEditEvaluationEvidenceV1,
@@ -41,7 +42,11 @@ import {
   type SemanticLineageSnapshot,
   type SemanticAuthoringAuthorityIdV2,
 } from '@scratch-agent/ir/edit'
-import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
+import {
+  RESOURCE_PROFILE_NAMES_V1,
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
 import {
@@ -581,14 +586,18 @@ async function replayCellRuntimeAuthoritiesV1(input: {
   semanticSourceIdentity: EditSemanticSourceIdentityHashProjectionV1
   semanticSourceSha256: string
   historySha256: string
+  resourceProfile: ResourceProfileNameV1 | undefined
 }): Promise<ReplayedProductionAuthorityContextV1>
 {
   const sourceBytes = await input.store.readImmutable(input.layout.sourceInput)
   const candidateBytes = await input.store.readImmutable(
     input.evaluated.candidateKey
   )
-  const sourceProject = await ProjectIR.fromSb3(sourceBytes)
-  const candidateProject = await ProjectIR.fromSb3(candidateBytes)
+  const archive = {
+    limits: resourceProfileV1(input.resourceProfile).archiveDefaults,
+  }
+  const sourceProject = await ProjectIR.fromSb3(sourceBytes, archive)
+  const candidateProject = await ProjectIR.fromSb3(candidateBytes, archive)
   const sourceRevision = input.revisions[0]!
   const sourceLineage = sourceRevision.activeLineage as SemanticLineageSnapshot
   const candidateLineage = input.evaluated
@@ -602,8 +611,16 @@ async function replayCellRuntimeAuthoritiesV1(input: {
     candidateLineage
   )
   const [sourceArtifact, candidateArtifact] = await Promise.all([
-    bindEditRuntimeArtifactV1(sourceBytes, sourceAssignment),
-    bindEditRuntimeArtifactV1(candidateBytes, candidateAssignment),
+    bindEditRuntimeArtifactV1(
+      sourceBytes,
+      sourceAssignment,
+      input.resourceProfile
+    ),
+    bindEditRuntimeArtifactV1(
+      candidateBytes,
+      candidateAssignment,
+      input.resourceProfile
+    ),
   ])
   const sourceBindings = buildEditRuntimeBindingTableV1({
     source: sourceProject,
@@ -2054,6 +2071,7 @@ async function verifyRetainedEvaluationLifecycleV1(input: {
               semanticSourceIdentity: input.manifest.semanticSourceIdentity,
               semanticSourceSha256: input.prepared.semanticSourceSha256,
               historySha256: input.prepared.historySha256,
+              resourceProfile: input.resourceProfile,
             })
       const evidenceAuthority = await verifyRetainedEvaluationEvidenceV1({
         store: input.store,
@@ -3343,6 +3361,7 @@ interface VerifiedExportsV1
   attemptCount: number
   publishedCount: number
   publishedSha256: string | null
+  publishedByteLength: number | null
   receiptSha256: string | null
 }
 
@@ -3714,6 +3733,7 @@ async function verifyExports(
   let attemptCount = 0
   let publishedCount = 0
   let publishedSha256: string | null = null
+  let publishedByteLength: number | null = null
   let receiptSha256: string | null = null
   const seenSequences = new Set<number>()
   for (const [directory, names] of [...directories].sort(([left], [right]) =>
@@ -4362,6 +4382,7 @@ async function verifyExports(
           `export ${sequence} published identity is not the exact evaluated head`
         )
       publishedSha256 = receipt.publishedSha256
+      publishedByteLength = receipt.publishedByteLength
       if (
         receipt.schemaVersion !== 1 ||
         !sameCanonical(
@@ -4708,7 +4729,13 @@ async function verifyExports(
     failures.push('export directories do not form one contiguous ordinal chain')
   if (publishedCount > 1)
     failures.push('session retains more than its single permitted publication')
-  return { attemptCount, publishedCount, publishedSha256, receiptSha256 }
+  return {
+    attemptCount,
+    publishedCount,
+    publishedSha256,
+    publishedByteLength,
+    receiptSha256,
+  }
 }
 
 async function verifyReports(
@@ -5145,6 +5172,22 @@ export async function verifyEditSessionReplayV1(
     options.artifactStore,
     layout.session
   )
+  // use the retained digest for diagnostics only, never to select a larger grant
+  const requested = options.resourceProfile ?? 'standard'
+  const recorded = RESOURCE_PROFILE_NAMES_V1.find((name) =>
+  {
+    const profile = resourceProfileV1(name)
+    return (
+      editAdmissionProfileSha256V1(
+        profile.archiveDefaults,
+        profile.editDefaults
+      ) === manifest.semanticSourceIdentity.admissionProfileSha256
+    )
+  })
+  if (recorded && recorded !== requested)
+    throw new Error(
+      `edit.resource_profile_mismatch: replay selected ${requested}, retained admission used ${recorded}`
+    )
   const semanticAuthority = retainedEditSemanticAuthorityV1(manifest)
   const headPointer = await readJson<HeadPointerV1>(
     options.artifactStore,
@@ -5487,11 +5530,16 @@ export async function verifyEditSessionReplayV1(
       if (!selected) failures.push(`revision ${index} restore target is absent`)
       else
       {
+        const archive = {
+          limits: resourceProfileV1(options.resourceProfile).archiveDefaults,
+        }
         const fromProject = await ProjectIR.fromSb3(
-          await options.artifactStore.readImmutable(predecessor.candidateKey)
+          await options.artifactStore.readImmutable(predecessor.candidateKey),
+          archive
         )
         const selectedProject = await ProjectIR.fromSb3(
-          await options.artifactStore.readImmutable(selected.candidateKey)
+          await options.artifactStore.readImmutable(selected.candidateKey),
+          archive
         )
         const restoreDeltaInput = {
           before: fromProject,
@@ -5826,6 +5874,7 @@ export async function verifyEditSessionReplayV1(
     verifiedCertificateCount: certificates.length,
     verifiedExportCount: exports.attemptCount,
     publishedSha256: exports.publishedSha256,
+    publishedByteLength: exports.publishedByteLength,
     exportReceiptSha256: exports.receiptSha256,
     reconstructedExternalObservations:
       evaluations.reconstructedExternalObservations,
