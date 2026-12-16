@@ -25,6 +25,8 @@ export const WORKSPACE_EDITOR_SOURCE_PATH_V2 = 'workspace-editor.json'
 export const TURBOWARP_SETTINGS_MARKER_V1 = ' // _twconfig_'
 // the edit contract's comment text bound (AuthoringCommentTextV1), so every comment stays editable by edit tools
 export const WORKSPACE_COMMENT_TEXT_LIMIT_V2 = 4096
+// cap sampled comment.overlap pairs so dense layouts stay bounded while reporting true totals
+export const WORKSPACE_COMMENT_OVERLAP_SAMPLE_LIMIT_V2 = 1024
 export const TURBOWARP_SETTINGS_LAYOUT_V1: Readonly<WorkspaceCommentLayoutV2> =
   Object.freeze({ x: 0, y: -180, width: 440, height: 120, minimized: true })
 export const WORKSPACE_NOTE_LAYOUT_V2 = Object.freeze({
@@ -114,7 +116,22 @@ export interface WorkspaceEditorDiagnosticV2
   readonly commentId?: string
   readonly otherCommentId?: string
   readonly blockId?: string
+  readonly sampled?: number
+  readonly total?: number
+  readonly truncated?: boolean
   readonly message: string
+}
+export interface WorkspaceCommentOverlapSummaryV2
+{
+  readonly sampleLimit: number
+  readonly sampled: number
+  readonly total: number
+  readonly truncated: boolean
+}
+export interface WorkspaceCommentDiagnosticsReportV2
+{
+  readonly diagnostics: readonly WorkspaceEditorDiagnosticV2[]
+  readonly overlaps: WorkspaceCommentOverlapSummaryV2
 }
 
 function record(
@@ -163,6 +180,19 @@ function identity(value: unknown, path: string): void
     fail(path, 'expected a logical ID')
 }
 
+// turbowarp & tape-stepper parse settings from lines ending in the exact marker suffix
+function turboWarpSettingsLines(text: string): string[]
+{
+  return text
+    .split(/\r?\n/)
+    .filter((line) => line.endsWith(TURBOWARP_SETTINGS_MARKER_V1))
+}
+
+export function hasTurboWarpSettingsLineSuffixV1(text: string): boolean
+{
+  return turboWarpSettingsLines(text).length > 0
+}
+
 function commentText(value: unknown, path: string): void
 {
   if (
@@ -174,6 +204,16 @@ function commentText(value: unknown, path: string): void
     fail(
       path,
       `expected a nonempty string of at most ${WORKSPACE_COMMENT_TEXT_LIMIT_V2} characters`
+    )
+}
+
+function authoredCommentText(value: unknown, path: string): void
+{
+  commentText(value, path)
+  if (hasTurboWarpSettingsLineSuffixV1(value as string))
+    fail(
+      path,
+      `ordinary comment text must not end a line with ${JSON.stringify(TURBOWARP_SETTINGS_MARKER_V1)}`
     )
 }
 
@@ -239,7 +279,7 @@ function note(value: unknown, path: string): void
     fail(`${path}/ownerKind`, 'expected procedure or script')
   identity(v.ownerId, `${path}/ownerId`)
   if (v.anchor !== undefined) identity(v.anchor, `${path}/anchor`)
-  commentText(v.text, `${path}/text`)
+  authoredCommentText(v.text, `${path}/text`)
   if (v.layout !== undefined) partialLayout(v.layout, `${path}/layout`)
 }
 
@@ -247,7 +287,7 @@ function section(value: unknown, path: string): void
 {
   const v = record(value, path, ['targetId', 'text', 'layout'])
   identity(v.targetId, `${path}/targetId`)
-  commentText(v.text, `${path}/text`)
+  authoredCommentText(v.text, `${path}/text`)
   partialLayout(v.layout, `${path}/layout`)
   const layout = v.layout as Record<string, unknown>
   if (layout.x === undefined || layout.y === undefined)
@@ -340,9 +380,13 @@ function existingComment(
   }
   if (request.marker === undefined) return undefined
   const marker = request.marker
+  const matchesMarker = (text: string): boolean =>
+    marker === TURBOWARP_SETTINGS_MARKER_V1
+      ? hasTurboWarpSettingsLineSuffixV1(text)
+      : text.includes(marker)
   const matches = project.json.targets.flatMap((owner, targetIndex) =>
     scratchRecordEntries(owner.comments ?? {})
-      .filter(([, comment]) => comment.text.includes(marker))
+      .filter(([, comment]) => matchesMarker(comment.text))
       .map(([commentId, comment]) => ({ targetIndex, commentId, comment }))
   )
   if (matches.length === 0) return undefined
@@ -364,11 +408,38 @@ export function assignWorkspaceCommentsV2(
   requests: readonly WorkspaceCommentRequestV2[]
 ): WorkspaceCommentAssignmentV2[]
 {
+  let settingsRequest: { targetIndex: number; text: string } | undefined
+  for (const request of requests)
+  {
+    const target = project.json.targets[request.targetIndex]
+    if (!target) conflict(`${request.opId}: comment target is absent`)
+    if (request.marker === TURBOWARP_SETTINGS_MARKER_V1)
+    {
+      commentText(request.text, `${request.opId}/text`)
+      if (request.blockId !== null)
+        conflict(`${request.opId}: settings comment must be detached`)
+      if (!target.isStage)
+        conflict(`${request.opId}: settings comment must be on the stage`)
+      if (turboWarpSettingsLines(request.text).length !== 1)
+        fail(`${request.opId}/text`, 'expected exactly one settings line')
+      if (
+        settingsRequest !== undefined &&
+        (settingsRequest.targetIndex !== request.targetIndex ||
+          settingsRequest.text !== request.text)
+      )
+        conflict(`${request.opId}: a conflicting marked comment exists`)
+      settingsRequest = {
+        targetIndex: request.targetIndex,
+        text: request.text,
+      }
+    }
+    else
+    {
+      authoredCommentText(request.text, `${request.opId}/text`)
+    }
+  }
   return requests.map((request) =>
   {
-    if (!project.json.targets[request.targetIndex])
-      conflict(`${request.opId}: comment target is absent`)
-    commentText(request.text, `${request.opId}/text`)
     const existing = existingComment(project, request)
     const summary = {
       opId: request.opId,
@@ -403,37 +474,75 @@ interface PlacedComment
   readonly bottom: number
 }
 
-// expanded comments whose stored rectangles intersect, found by a sweep over their left edges
-function overlaps(
+// expanded comments whose stored rectangles intersect, sampled stably up to remainingBudget while counting true total
+function collectOverlaps(
   targetIndex: number,
-  placed: PlacedComment[]
-): WorkspaceEditorDiagnosticV2[]
+  placed: PlacedComment[],
+  found: WorkspaceEditorDiagnosticV2[],
+  remainingBudget: number
+): { sampled: number; total: number }
 {
-  const found: WorkspaceEditorDiagnosticV2[] = []
-  placed.sort((a, b) => a.x - b.x || a.y - b.y)
-  for (const [index, left] of placed.entries())
-    for (const right of placed.slice(index + 1))
+  placed.sort(
+    (a, b) =>
+      a.x - b.x ||
+      a.y - b.y ||
+      (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0)
+  )
+  let sampled = 0
+  let total = 0
+  for (let leftIndex = 0; leftIndex < placed.length; leftIndex++)
+  {
+    const left = placed[leftIndex]!
+    for (
+      let rightIndex = leftIndex + 1;
+      rightIndex < placed.length;
+      rightIndex++
+    )
     {
+      const right = placed[rightIndex]!
       if (right.x >= left.right) break
       if (right.y < left.bottom && left.y < right.bottom)
-        found.push({
-          code: 'comment.overlap',
-          targetIndex,
-          commentId: left.commentId,
-          otherCommentId: right.commentId,
-          message: 'expanded comments overlap on the workspace',
-        })
+      {
+        total++
+        if (sampled < remainingBudget)
+        {
+          found.push({
+            code: 'comment.overlap',
+            targetIndex,
+            commentId: left.commentId,
+            otherCommentId: right.commentId,
+            message: 'expanded comments overlap on the workspace',
+          })
+          sampled++
+        }
+      }
     }
-  return found
+  }
+  if (total > sampled)
+    found.push({
+      code: 'comment.overlap_truncated',
+      targetIndex,
+      sampled,
+      total,
+      truncated: true,
+      message: `sampled ${sampled} of ${total} overlapping expanded comment pairs`,
+    })
+  return { sampled, total }
 }
 
-// broken links, unusable layouts, overlapping expanded comments & misplaced turbowarp settings in a project
-export function workspaceCommentDiagnosticsV2(
-  project: ProjectIR
-): WorkspaceEditorDiagnosticV2[]
+// broken links, unusable layouts, bounded overlapping expanded comments & misplaced turbowarp settings in a project
+export function workspaceCommentDiagnosticsReportV2(
+  project: ProjectIR,
+  sampleLimit = WORKSPACE_COMMENT_OVERLAP_SAMPLE_LIMIT_V2
+): WorkspaceCommentDiagnosticsReportV2
 {
+  if (!Number.isSafeInteger(sampleLimit) || sampleLimit < 0)
+    fail('sampleLimit', 'expected a nonnegative safe integer')
   const found: WorkspaceEditorDiagnosticV2[] = []
   const markers: { targetIndex: number; commentId: string }[] = []
+  let markerLineCount = 0
+  let sampledOverlaps = 0
+  let totalOverlaps = 0
   for (const [targetIndex, target] of project.json.targets.entries())
   {
     const placed: PlacedComment[] = []
@@ -443,8 +552,12 @@ export function workspaceCommentDiagnosticsV2(
       target.comments ?? {}
     ))
     {
-      if (comment.text.includes(TURBOWARP_SETTINGS_MARKER_V1))
+      const settingsLines = turboWarpSettingsLines(comment.text).length
+      if (settingsLines > 0)
+      {
+        markerLineCount += settingsLines
         markers.push({ targetIndex, commentId })
+      }
       if (comment.text.length > WORKSPACE_COMMENT_TEXT_LIMIT_V2)
         report('comment.text_length', commentId, 'text exceeds the edit bound')
       if (typeof comment.blockId === 'string')
@@ -484,14 +597,21 @@ export function workspaceCommentDiagnosticsV2(
           blockId,
           message: 'block names a comment that is not attached to it',
         })
-    found.push(...overlaps(targetIndex, placed))
+    const targetOverlaps = collectOverlaps(
+      targetIndex,
+      placed,
+      found,
+      sampleLimit - sampledOverlaps
+    )
+    sampledOverlaps += targetOverlaps.sampled
+    totalOverlaps += targetOverlaps.total
   }
   for (const marker of markers)
   {
     const comment =
       project.json.targets[marker.targetIndex]!.comments![marker.commentId]!
     if (
-      markers.length > 1 ||
+      markerLineCount > 1 ||
       !project.json.targets[marker.targetIndex]!.isStage ||
       comment.blockId != null
     )
@@ -501,5 +621,20 @@ export function workspaceCommentDiagnosticsV2(
         message: 'turbowarp reads one detached settings comment on the stage',
       })
   }
-  return found
+  return {
+    diagnostics: found,
+    overlaps: {
+      sampleLimit,
+      sampled: sampledOverlaps,
+      total: totalOverlaps,
+      truncated: totalOverlaps > sampledOverlaps,
+    },
+  }
+}
+
+export function workspaceCommentDiagnosticsV2(
+  project: ProjectIR
+): WorkspaceEditorDiagnosticV2[]
+{
+  return [...workspaceCommentDiagnosticsReportV2(project).diagnostics]
 }

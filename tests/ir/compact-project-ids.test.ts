@@ -1,7 +1,8 @@
 // tests/ir/compact-project-ids.test.ts
-// compaction references survive packing, vm serialization & zip64 round-trip
+// compaction keeps references, vm behavior & source-map links across packing, serialization & zip64
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
@@ -9,7 +10,13 @@ import {
   compactProjectIds,
   roundTripSb3,
   verifyProjectIdReferences,
+  type CompactProjectIdsOptions,
 } from '@scratch-agent/ir'
+import {
+  remapWorkspaceSourceMapV2,
+  type WorkspaceIdRenamesV2,
+  type WorkspaceSourceMapV2,
+} from '@scratch-agent/ir/authoring'
 import { createVmWithEvidence } from '@scratch-agent/runner'
 import {
   HARD_SB3_LIMITS,
@@ -20,6 +27,7 @@ import {
   type Block,
   type Monitor,
   type ProjectJson,
+  type Target,
 } from '@scratch-agent/sb3'
 
 import { fixturePath } from '../helpers/repo-paths.js'
@@ -175,4 +183,318 @@ test('compacted project round-trips losslessly with ZIP64 entry count', async ()
   const unpacked = await unpackSb3(archive, { limits: HARD_SB3_LIMITS })
   const issues = verifyProjectIdReferences(JSON.parse(unpacked.projectJsonText))
   assert.deepEqual(issues, [])
+})
+
+const SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+const SVG_MD5 = createHash('md5').update(SVG).digest('hex')
+const SVG_ASSET: Asset = {
+  path: `${SVG_MD5}.svg`,
+  bytes: new TextEncoder().encode(SVG),
+}
+
+const makeTarget = (
+  patch: Partial<Target> & Pick<Target, 'isStage' | 'name'>
+) =>
+  ({
+    variables: {},
+    lists: {},
+    broadcasts: {},
+    blocks: {},
+    comments: {},
+    currentCostume: 0,
+    costumes: [
+      {
+        name: 'c',
+        assetId: SVG_MD5,
+        dataFormat: 'svg',
+        md5ext: `${SVG_MD5}.svg`,
+        rotationCenterX: 0,
+        rotationCenterY: 0,
+      },
+    ],
+    sounds: [],
+    volume: 100,
+    ...patch,
+  }) as Target
+
+// stage flag broadcasts go; the sprite's commented hat doubles its local x (initially 1) beside a palette reporter
+// * the hat & x are the most used ids, so an unreserved allocator gives the hat the monitor's id
+function broadcastProject(monitored: boolean): ProjectJson
+{
+  const stage = makeTarget({
+    isStage: true,
+    name: 'Stage',
+    layerOrder: 0,
+    tempo: 60,
+    videoTransparency: 50,
+    videoState: 'on',
+    textToSpeechLanguage: null,
+    broadcasts: { msg_long: 'go' },
+    blocks: {
+      flag_long: makeBlock('event_whenflagclicked', {
+        next: 'bc_long',
+        x: 0,
+        y: 0,
+      }),
+      bc_long: makeBlock('event_broadcast', {
+        parent: 'flag_long',
+        inputs: { BROADCAST_INPUT: [1, [11, 'go', 'msg_long']] },
+      }),
+    },
+  })
+  const sprite = makeTarget({
+    isStage: false,
+    name: 'S',
+    layerOrder: 1,
+    visible: true,
+    x: 0,
+    y: 0,
+    size: 100,
+    direction: 90,
+    draggable: false,
+    rotationStyle: 'all around',
+    variables: { var_x_long: ['x', 1] },
+    blocks: {
+      hat_long: makeBlock('event_whenbroadcastreceived', {
+        next: 'chg_long',
+        fields: { BROADCAST_OPTION: ['go', 'msg_long'] },
+        comment: 'note_long',
+        x: 0,
+        y: 0,
+      }),
+      chg_long: makeBlock('data_changevariableby', {
+        parent: 'hat_long',
+        inputs: { VALUE: [3, [12, 'x', 'var_x_long'], [4, '1']] },
+        fields: { VARIABLE: ['x', 'var_x_long'] },
+      }),
+      reporter_long: [12, 'x', 'var_x_long', 40, 40],
+    },
+    comments: {
+      note_long: {
+        blockId: 'hat_long',
+        text: 'doubles x',
+        x: 80,
+        y: 0,
+        width: 200,
+        height: 200,
+        minimized: false,
+      },
+      loose_long: {
+        blockId: null,
+        text: 'section',
+        x: 400,
+        y: 0,
+        width: 200,
+        height: 200,
+        minimized: false,
+      },
+    },
+  })
+  const monitor: Monitor = {
+    ...makeMonitor('var_x_long', 'S'),
+    mode: 'default',
+    opcode: 'data_variable',
+    params: { VARIABLE: 'x' },
+    value: 1,
+    sliderMin: 0,
+    sliderMax: 100,
+    isDiscrete: true,
+  }
+  return {
+    targets: [stage, sprite],
+    monitors: monitored ? [monitor] : [],
+    extensions: [],
+    meta: { semver: '3.0.0', vm: '0.2.0', agent: '' },
+  } as ProjectJson
+}
+
+interface SteppedVm
+{
+  greenFlag(): void
+  runtime: {
+    _step(): void
+    targets: { variables: Record<string, { name: string; value: unknown }> }[]
+  }
+}
+
+// x after each of four official-vm steps from the green flag
+async function stepX(project: ProjectJson): Promise<unknown[]>
+{
+  const packed = await packSb3(JSON.stringify(project), [SVG_ASSET], PACK_OPTS)
+  const { vm } = await createVmWithEvidence(packed)
+  const stepped = vm as unknown as SteppedVm
+  const values: unknown[] = []
+  try
+  {
+    stepped.greenFlag()
+    for (let step = 0; step < 4; step++)
+    {
+      stepped.runtime._step()
+      const x = stepped.runtime.targets
+        .flatMap((target) => Object.values(target.variables))
+        .find((variable) => variable.name === 'x')
+      values.push(x?.value)
+    }
+  }
+  finally
+  {
+    vm.quit()
+  }
+  return values
+}
+
+const PASSES: Record<string, CompactProjectIdsOptions> = {
+  full: {},
+  partial: { comments: false, arguments: false },
+}
+
+test('compaction keeps broadcast behavior beside a visible monitor in the vm', async () =>
+{
+  const project = broadcastProject(true)
+  const before = await stepX(project)
+  assert.ok(before.includes(2), `original stepped ${before}`)
+
+  // a hat holding the monitor's id is the collision the checker must name
+  const collided = structuredClone(project)
+  const { hat_long: hat, ...rest } = collided.targets[1]!.blocks
+  collided.targets[1]!.blocks = { var_x_long: hat!, ...rest }
+  ;(rest.chg_long as Block).parent = 'var_x_long'
+  collided.targets[1]!.comments!.note_long!.blockId = 'var_x_long'
+  const kinds = verifyProjectIdReferences(collided).map((issue) => issue.kind)
+  assert.ok(kinds.includes('block-monitor-collision'), `${kinds}`)
+
+  for (const [pass, opts] of Object.entries(PASSES))
+  {
+    const { project: compacted } = compactProjectIds(
+      structuredClone(project),
+      opts
+    )
+    const monitorIds = compacted.monitors!.map((monitor) => monitor.id)
+    for (const target of compacted.targets)
+    {
+      for (const id of monitorIds)
+        assert.equal(
+          id in target.blocks,
+          false,
+          `${pass}: block reuses monitor ${id}`
+        )
+    }
+    assert.deepEqual(await stepX(compacted), before, pass)
+  }
+})
+
+test('palette reporters & script blocks stay disjoint from declarations w/o monitors', async () =>
+{
+  const project = broadcastProject(false)
+  const before = await stepX(project)
+  assert.ok(before.includes(2), `original stepped ${before}`)
+  for (const [pass, opts] of Object.entries(PASSES))
+  {
+    const { project: compacted } = compactProjectIds(
+      structuredClone(project),
+      opts
+    )
+    assert.deepEqual(verifyProjectIdReferences(compacted), [], pass)
+    const declarations = new Set(
+      compacted.targets.flatMap((target) => [
+        ...Object.keys(target.variables),
+        ...Object.keys(target.lists ?? {}),
+        ...Object.keys(target.broadcasts ?? {}),
+      ])
+    )
+    const sprite = compacted.targets[1]!
+    const reporter = Object.values(sprite.blocks).find((entry) =>
+      Array.isArray(entry)
+    ) as readonly unknown[] | undefined
+    assert.ok(declarations.has(reporter?.[2] as string), pass)
+    for (const target of compacted.targets)
+    {
+      for (const id of Object.keys(target.blocks))
+        assert.equal(
+          declarations.has(id),
+          false,
+          `${pass}: block ${id} reuses a declaration`
+        )
+    }
+    assert.deepEqual(await stepX(compacted), before, pass)
+  }
+})
+
+test('block & comment renames keep a remapped source map linked to the final project', () =>
+{
+  const project = broadcastProject(true)
+  const map: WorkspaceSourceMapV2 = {
+    schemaVersion: 1,
+    kind: 'scratch-workspace-source-map',
+    planSha256: 'plan',
+    candidateSha256: 'candidate',
+    settingsComment: null,
+    sectionComments: [{ targetIndex: 1, commentId: 'loose_long' }],
+    entries: [
+      {
+        ownerKind: 'script',
+        logicalId: 'bump',
+        targetIndex: 1,
+        blockId: 'hat_long',
+        x: 0,
+        y: 0,
+        aliases: { change: 'chg_long', inlined: null },
+        commentIds: ['note_long'],
+      },
+    ],
+    diagnostics: [
+      {
+        code: 'comment.overlap',
+        targetIndex: 1,
+        commentId: 'note_long',
+        otherCommentId: 'loose_long',
+        blockId: 'chg_long',
+        message: 'fixture diagnostic',
+      },
+    ],
+    overlapSummary: {
+      sampleLimit: 1024,
+      sampled: 1,
+      total: 1,
+      truncated: false,
+    },
+  }
+
+  const renames = new Map<number, WorkspaceIdRenamesV2>()
+  const record = (
+    index: number,
+    kind: 'blocks' | 'comments',
+    ids: ReadonlyMap<string, string>
+  ) => renames.set(index, { ...renames.get(index), [kind]: ids })
+  const { project: compacted } = compactProjectIds(structuredClone(project), {
+    onBlockIds: (index, ids) => record(index, 'blocks', ids),
+    onCommentIds: (index, ids) => record(index, 'comments', ids),
+  })
+  const remapped = remapWorkspaceSourceMapV2(map, renames, 'final')
+
+  const sprite = compacted.targets[1]!
+  const comments = sprite.comments ?? {}
+  const [entry] = remapped.entries
+  assert.notEqual(entry!.blockId, 'hat_long')
+  assert.equal(
+    (sprite.blocks[entry!.blockId] as Block).opcode,
+    'event_whenbroadcastreceived'
+  )
+  const change = entry!.aliases.change!
+  assert.equal((sprite.blocks[change] as Block).opcode, 'data_changevariableby')
+  assert.equal(entry!.aliases.inlined, null)
+  const [note] = entry!.commentIds
+  assert.notEqual(note, 'note_long')
+  assert.equal(comments[note!]?.blockId, entry!.blockId)
+  assert.equal((sprite.blocks[entry!.blockId] as Block).comment, note)
+  const [section] = remapped.sectionComments!
+  assert.equal(comments[section!.commentId]?.text, 'section')
+  const [diagnostic] = remapped.diagnostics
+  assert.equal(diagnostic!.blockId, change)
+  assert.deepEqual(
+    [diagnostic!.commentId, diagnostic!.otherCommentId],
+    [note, section!.commentId]
+  )
+  assert.equal(remapped.finalSha256, 'final')
 })

@@ -9,8 +9,9 @@ import {
   TURBOWARP_SETTINGS_MARKER_V1,
   assignWorkspaceCommentsV2,
   turboWarpSettingsCommentTextV1,
-  workspaceCommentDiagnosticsV2,
+  workspaceCommentDiagnosticsReportV2,
   type WorkspaceCommentAssignmentV2,
+  type WorkspaceCommentOverlapSummaryV2,
   type WorkspaceCommentRequestV2,
   type WorkspaceEditorDiagnosticV2,
   type WorkspaceEditorSourceV2,
@@ -58,6 +59,7 @@ export interface WorkspaceSourceMapV2
   readonly sectionComments?: readonly WorkspaceSourceCommentV2[]
   readonly entries: readonly WorkspaceSourceMapEntryV2[]
   readonly diagnostics: readonly WorkspaceEditorDiagnosticV2[]
+  readonly overlapSummary: WorkspaceCommentOverlapSummaryV2
 }
 
 const SETTINGS_OP_ID = 'workspace-editor:turbowarp-settings'
@@ -263,6 +265,9 @@ export class WorkspaceEditorRecorderV2
     const sections = this.assignments
       .filter((assignment) => assignment.opId.startsWith(SECTION_OP_PREFIX))
       .map(({ targetIndex, commentId }) => ({ targetIndex, commentId }))
+    const commentReport = workspaceCommentDiagnosticsReportV2(project)
+    for (const diagnostic of commentReport.diagnostics)
+      diagnostics.push(diagnostic)
     return {
       schemaVersion: 1,
       kind: 'scratch-workspace-source-map',
@@ -273,7 +278,8 @@ export class WorkspaceEditorRecorderV2
         : null,
       ...(sections.length === 0 ? {} : { sectionComments: sections }),
       entries,
-      diagnostics: [...diagnostics, ...workspaceCommentDiagnosticsV2(project)],
+      diagnostics,
+      overlapSummary: commentReport.overlaps,
     }
   }
 }

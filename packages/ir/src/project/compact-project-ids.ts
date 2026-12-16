@@ -34,6 +34,7 @@ export interface CompactProjectIdsOptions
   // verify every reference resolves cleanly after compaction (default true)
   verifyReferences?: boolean
   onBlockIds?: (index: number, ids: ReadonlyMap<string, string>) => void
+  onCommentIds?: (index: number, ids: ReadonlyMap<string, string>) => void
 }
 
 export interface CompactProjectIdsCounts
@@ -71,6 +72,8 @@ export type ProjectIdReferenceIssueKind =
   | 'declaration-field'
   | 'declaration-duplicate'
   | 'monitor-declaration'
+  | 'block-declaration-collision'
+  | 'block-monitor-collision'
 
 export interface ProjectIdReferenceIssue
 {
@@ -111,10 +114,11 @@ function shortId(index: number): string
   return id
 }
 
-// allocate the shortest ids to the most used keys; stable ties keep the source order
+// allocate the shortest unreserved ids to the most used keys; stable ties keep the source order
 function allocateIds(
   keys: readonly string[],
-  visit: (use: (id: unknown) => void) => void
+  visit: (use: (id: unknown) => void) => void,
+  reserved: ReadonlySet<string> = new Set()
 ): Map<string, string>
 {
   const counts = new Map<string, number>(keys.map((id) => [id, 0]))
@@ -123,11 +127,58 @@ function allocateIds(
     if (typeof id === 'string' && counts.has(id))
       counts.set(id, counts.get(id)! + 1)
   })
-  return new Map(
-    [...counts]
-      .sort((left, right) => right[1] - left[1])
-      .map(([id], index) => [id, shortId(index)])
-  )
+  const assigned = new Map<string, string>()
+  let cursor = 0
+  for (const [id] of [...counts].sort((left, right) => right[1] - left[1]))
+  {
+    let next = shortId(cursor++)
+    while (reserved.has(next)) next = shortId(cursor++)
+    assigned.set(id, next)
+  }
+  return assigned
+}
+
+// reserve declaration ids (incl. variable/list palette reporters) & every monitor id against script blocks
+function collectReservedBlockIds(project: ProjectJson): Set<string>
+{
+  const reserved = new Set<string>()
+  visitDeclarationRefs(project, (id) =>
+  {
+    if (typeof id === 'string') reserved.add(id)
+  })
+  for (const monitor of project.monitors ?? []) reserved.add(monitor.id)
+  return reserved
+}
+
+// reserve every block id, kept monitor id & undeclared ref against newly allocated declaration ids
+function collectReservedDeclarationIds(
+  project: ProjectJson,
+  declarationKeys: ReadonlySet<string>
+): Set<string>
+{
+  const reserved = new Set<string>()
+  for (const target of project.targets)
+  {
+    for (const [id, entry] of scratchRecordEntries(target.blocks))
+    {
+      reserved.add(id)
+      if (!Array.isArray(entry))
+      {
+        const block = entry as BlockWithOptionalId
+        if (typeof block.id === 'string') reserved.add(block.id)
+      }
+    }
+  }
+  for (const monitor of project.monitors ?? [])
+  {
+    if (!isDeclarationMonitor(monitor) || !declarationKeys.has(monitor.id))
+      reserved.add(monitor.id)
+  }
+  visitDeclarationRefs(project, (id) =>
+  {
+    if (typeof id === 'string' && !declarationKeys.has(id)) reserved.add(id)
+  })
+  return reserved
 }
 
 function invertIdMap(ids: ReadonlyMap<string, string>): Map<string, string>
@@ -218,32 +269,36 @@ function renameBlocksAndComments(
 
 function compactTargetBlockIdsInPlace(
   target: Target,
+  reserved: ReadonlySet<string>,
   capture?: (ids: ReadonlyMap<string, string>) => void
 ): number
 {
   const keys = scratchRecordKeys(target.blocks)
-  const ids = allocateIds(keys, (use) =>
-  {
-    for (const [id, entry] of scratchRecordEntries(target.blocks))
+  const ids = allocateIds(
+    keys,
+    (use) =>
     {
-      use(id)
-      if (Array.isArray(entry)) continue
-      const block = entry as BlockWithOptionalId
-      if (typeof block.id === 'string') use(block.id)
-      use(block.next)
-      use(block.parent)
-      for (const [, input] of scratchRecordEntries(block.inputs))
+      for (const [id, entry] of scratchRecordEntries(target.blocks))
       {
-        for (let index = 1; index < input.length; index++)
+        use(id)
+        if (Array.isArray(entry)) continue
+        const block = entry as BlockWithOptionalId
+        if (typeof block.id === 'string') use(block.id)
+        use(block.next)
+        use(block.parent)
+        for (const [, input] of scratchRecordEntries(block.inputs))
         {
-          if (typeof input[index] === 'string') use(input[index])
+          for (let index = 1; index < input.length; index++)
+          {
+            if (typeof input[index] === 'string') use(input[index])
+          }
         }
       }
-    }
-    for (const [, comment] of scratchRecordEntries(target.comments))
-      use(comment.blockId)
-  })
-  capture?.(new Map(ids))
+      for (const [, comment] of scratchRecordEntries(target.comments))
+        use(comment.blockId)
+    },
+    reserved
+  )
   const compact = renameBlocksAndComments(target.blocks, target.comments, ids)
   const restored = renameBlocksAndComments(
     compact.blocks,
@@ -257,6 +312,7 @@ function compactTargetBlockIdsInPlace(
     throw new Error(`Block graph did not round-trip for ${target.name}`)
   target.blocks = compact.blocks
   if (compact.comments !== undefined) target.comments = compact.comments
+  capture?.(new Map(ids))
   return ids.size
 }
 
@@ -267,9 +323,10 @@ export function compactBlockIds(project: ProjectJson): {
 }
 {
   const result = structuredClone(project)
+  const reserved = collectReservedBlockIds(result)
   let blocks = 0
   for (const target of result.targets)
-    blocks += compactTargetBlockIdsInPlace(target)
+    blocks += compactTargetBlockIdsInPlace(target, reserved)
   return { project: result, blocks }
 }
 
@@ -301,10 +358,17 @@ function renameCommentsAndBlockRefs(
   return { blocks: nextBlocks, comments: nextComments }
 }
 
-function compactTargetCommentIdsInPlace(target: Target): number
+function compactTargetCommentIdsInPlace(
+  target: Target,
+  capture?: (ids: ReadonlyMap<string, string>) => void
+): number
 {
   const keys = scratchRecordKeys(target.comments)
-  if (keys.length === 0 || !target.comments) return 0
+  if (keys.length === 0 || !target.comments)
+  {
+    capture?.(new Map())
+    return 0
+  }
   const ids = allocateIds(keys, (use) =>
   {
     for (const [id, entry] of scratchRecordEntries(target.comments))
@@ -335,6 +399,7 @@ function compactTargetCommentIdsInPlace(target: Target): number
     throw new Error(`Comment ids did not round-trip for ${target.name}`)
   target.blocks = compact.blocks
   target.comments = compact.comments
+  capture?.(new Map(ids))
   return ids.size
 }
 
@@ -570,7 +635,7 @@ function renameDeclarations(
   return result
 }
 
-// declarations use a separate namespace from blocks; the inverse must restore every byte, including key order
+// declarations stay disjoint from script blocks & kept monitors; inverse must restore every byte & key order
 export function compactDeclarationIds(project: ProjectJson): {
   project: ProjectJson
   declarations: number
@@ -583,7 +648,12 @@ export function compactDeclarationIds(project: ProjectJson): {
       )
     ),
   ]
-  const ids = allocateIds(keys, (use) => visitDeclarationRefs(project, use))
+  const reserved = collectReservedDeclarationIds(project, new Set(keys))
+  const ids = allocateIds(
+    keys,
+    (use) => visitDeclarationRefs(project, use),
+    reserved
+  )
   const compact = renameDeclarations(project, ids)
   const restored = renameDeclarations(compact, invertIdMap(ids))
   if (JSON.stringify(restored) !== JSON.stringify(project))
@@ -909,6 +979,7 @@ function verifyTargetIdReferences(
   stageVariables: ReadonlySet<string>,
   stageLists: ReadonlySet<string>,
   allBroadcasts: ReadonlySet<string>,
+  allDeclarations: ReadonlySet<string>,
   issues: ProjectIdReferenceIssue[]
 ): void
 {
@@ -925,6 +996,16 @@ function verifyTargetIdReferences(
 
   for (const [blockId, entry] of scratchRecordEntries(target.blocks))
   {
+    if (allDeclarations.has(blockId))
+    {
+      issues.push({
+        kind: 'block-declaration-collision',
+        targetIndex,
+        targetName: target.name,
+        ownerId: blockId,
+        detail: `block id ${JSON.stringify(blockId)} collides with declaration id`,
+      })
+    }
     if (Array.isArray(entry))
     {
       checkPrimitiveRef(
@@ -993,6 +1074,19 @@ function verifyMonitorReferences(
 {
   for (const [monitorIndex, monitor] of (project.monitors ?? []).entries())
   {
+    for (const [targetIndex, target] of project.targets.entries())
+    {
+      if (hasScratchRecordKey(target.blocks, monitor.id))
+      {
+        issues.push({
+          kind: 'block-monitor-collision',
+          targetIndex,
+          targetName: target.name,
+          ownerId: monitor.id,
+          detail: `monitor ${monitorIndex} (${monitor.opcode}) id ${JSON.stringify(monitor.id)} collides with block id`,
+        })
+      }
+    }
     if (!isDeclarationMonitor(monitor)) continue
     const isList = monitor.opcode === 'data_listcontents'
     const candidates =
@@ -1035,6 +1129,11 @@ export function verifyProjectIdReferences(
   const allBroadcasts = new Set(
     project.targets.flatMap((target) => scratchRecordKeys(target.broadcasts))
   )
+  const allDeclarations = new Set(
+    project.targets.flatMap((target) =>
+      DECLARATION_KINDS.flatMap((kind) => scratchRecordKeys(target[kind]))
+    )
+  )
 
   for (const [targetIndex, target] of project.targets.entries())
   {
@@ -1044,6 +1143,7 @@ export function verifyProjectIdReferences(
       stageVariables,
       stageLists,
       allBroadcasts,
+      allDeclarations,
       issues
     )
   }
@@ -1073,16 +1173,21 @@ export function compactProjectIds(
 
   if (enableBlocks)
   {
+    const reservedBlocks = collectReservedBlockIds(current)
     for (const [index, target] of current.targets.entries())
       counts.blocks += compactTargetBlockIdsInPlace(
         target,
+        reservedBlocks,
         options.onBlockIds?.bind(undefined, index)
       )
   }
   if (enableComments)
   {
-    for (const target of current.targets)
-      counts.comments += compactTargetCommentIdsInPlace(target)
+    for (const [index, target] of current.targets.entries())
+      counts.comments += compactTargetCommentIdsInPlace(
+        target,
+        options.onCommentIds?.bind(undefined, index)
+      )
   }
   if (enableArguments)
   {
