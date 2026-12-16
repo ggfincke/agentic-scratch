@@ -4,13 +4,17 @@
 import { writeFile } from 'node:fs/promises'
 
 import {
+  chargeTapeEvents,
+  countTapeEvents,
   exactJson,
   firstRowDifference,
   foldRow,
   normalizeTape,
+  normalizeTapeEvents,
   TapeExpectChecker,
   tapeFromEvents,
   validateEvents,
+  type NormalizeTapeOptionsV1,
   type ReplayProfileV1,
   type TapeEventsV1,
   type TapeEventV1,
@@ -20,12 +24,19 @@ import {
   type TapeStartOptionsV1,
   type TapeStateV1,
   type TapeStopWhenV1,
-  type TapeTraceEndV1,
+  type TapeTraceEndV2,
+  type TapeTraceIdentityV2,
   type TapeTraceValueV1,
+  type TapeUnrepresentedV1,
   type TapeV1,
 } from '@scratch-agent/runner'
 
-import { TraceDigest, TraceWriter, type TraceReader } from './runner-trace.js'
+import {
+  TraceDigest,
+  type TraceReader,
+  type TraceWriter,
+} from './runner-trace.js'
+import { RunnerError } from './runner-wire.js'
 
 export interface DriveSessionMeta
 {
@@ -64,52 +75,41 @@ export interface RowCheck
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-// a schema v1 tape, or an already per-tick one (a trace's effective tape), as the page runs it
-export function tapeEvents(
-  tape: unknown,
-  profile: ReplayProfileV1
-): TapeEventsV1
+// the profile's key, pad & bound policy every tape entry point validates & charges under
+export function tapeOptions(profile: ReplayProfileV1): NormalizeTapeOptionsV1
 {
-  const options = {
+  return {
     keys: profile.keys,
     padButtons: profile.pad.buttons,
     padAxes: profile.pad.axes,
     maxTicks: profile.maxTicks,
     maxEvents: profile.maxEvents,
   }
-  if (isObject(tape) && 'schemaVersion' in tape)
-  {
-    return normalizeTape(tape, options)
-  }
-  if (
-    !isObject(tape) ||
-    !Number.isInteger(tape.ticks) ||
-    (tape.ticks as number) < 1 ||
-    (tape.ticks as number) > profile.maxTicks ||
-    !isObject(tape.events)
-  )
-  {
-    throw new Error('A tape is schema v1 or {ticks, events, expect?}')
-  }
-  const ticks = tape.ticks as number
-  const events: Record<string, TapeEventV1[]> = {}
-  for (const [tick, list] of Object.entries(tape.events))
-  {
-    const at = Number(tick)
-    if (!Number.isInteger(at) || at < 1 || at > ticks)
-    {
-      throw new Error(`Tape event tick outside 1..${ticks}`)
-    }
-    events[tick] = validateEvents(list, options)
-  }
-  const expect = tape.expect ?? {}
-  if (!isObject(expect)) throw new Error('A tape expect is an object')
-  return {
-    ticks,
-    events,
-    ...(isObject(tape.localStorage) ? { localStorage: tape.localStorage } : {}),
-    expect: expect as TapeEventsV1['expect'],
-  }
+}
+
+// a schema v1 tape, or an already per-tick one (a trace's effective tape), as the page runs it
+export function tapeEvents(
+  tape: unknown,
+  profile: ReplayProfileV1
+): TapeEventsV1
+{
+  const options = tapeOptions(profile)
+  return isObject(tape) && 'schemaVersion' in tape
+    ? normalizeTape(tape, options)
+    : normalizeTapeEvents(tape, options)
+}
+
+// the arguments DriveRun.start takes; writer is reserved by the caller & owned by the run once it starts
+export interface DriveStartArgs
+{
+  host: TapeHost
+  session: TapeHostSession
+  meta: DriveSessionMeta
+  tape: TapeEventsV1
+  options: TapeStartOptionsV1
+  identity: TapeTraceIdentityV2
+  writer: TraceWriter | null
+  check?: RowCheck
 }
 
 export class DriveRun
@@ -117,7 +117,11 @@ export class DriveRun
   private state: TapeStateV1
   private readonly digest: TraceDigest
   private readonly expect: TapeExpectChecker
-  private finished: TapeTraceEndV1 | null = null
+  private finished: TapeTraceEndV2 | null = null
+  // events scheduled so far, charged against the profile's maxEvents before any injection lands
+  private events: number
+  // sha-256 of the finished trace file, when one was written
+  traceFileSha256: string | null = null
 
   private constructor(
     private readonly host: TapeHost,
@@ -132,19 +136,12 @@ export class DriveRun
     this.state = { vars: { ...initial.vars }, lists: { ...initial.lists } }
     this.digest = new TraceDigest(initial)
     this.expect = new TapeExpectChecker(tape, initial)
+    this.events = countTapeEvents(tape)
   }
 
-  static async start(args: {
-    host: TapeHost
-    session: TapeHostSession
-    meta: DriveSessionMeta
-    tape: TapeEventsV1
-    options: TapeStartOptionsV1
-    trace: string | null
-    check?: RowCheck
-  }): Promise<DriveRun>
+  static async start(args: DriveStartArgs): Promise<DriveRun>
   {
-    const { host, session, meta, options, trace } = args
+    const { host, session, meta, options, writer } = args
     // * the page applies injections to its own copy; this one is the run's record & the trace's effective tape
     const tape: TapeEventsV1 = {
       ...args.tape,
@@ -164,22 +161,22 @@ export class DriveRun
         "A tape's localStorage seeds its session: open the session with it"
       )
     }
+    chargeTapeEvents(0, countTapeEvents(tape), host.profile.maxEvents)
     const initial = await session.call('start', { tape, options })
-    const writer = trace
-      ? await TraceWriter.create(trace, {
-          kind: 'header',
-          version: 1,
-          profile: host.profile.id,
-          archive: { path: meta.archivePath, sha256: session.sha256 },
-          clock: session.clock,
-          settings: session.settings,
-          tape,
-          options,
-          localStorage: meta.localStorage,
-          scale: meta.scale,
-          initial,
-        })
-      : null
+    await writer?.begin({
+      kind: 'header',
+      version: 2,
+      profile: host.profile.id,
+      identity: args.identity,
+      archive: { path: meta.archivePath, sha256: session.sha256 },
+      clock: session.clock,
+      settings: session.settings,
+      tape,
+      options,
+      localStorage: meta.localStorage,
+      scale: meta.scale,
+      initial,
+    })
     return new DriveRun(
       host,
       session,
@@ -203,9 +200,45 @@ export class DriveRun
   ): Promise<number>
   {
     this.open()
+    const total = this.charge(events.length)
     const landed = await this.session.call('inject', { tick, events })
     ;(this.tape.events[landed.tick] ??= []).push(...events)
+    this.events = total
     return landed.tick
+  }
+
+  // a press at the next (or given) tick & its release ticks later, as one charge & one page call
+  async hold(
+    key: string,
+    ticks: number,
+    tick: number | undefined
+  ): Promise<{ from: number; to: number }>
+  {
+    this.open()
+    const [press] = validateEvents(
+      [{ key, down: true }],
+      tapeOptions(this.host.profile)
+    )
+    const name = (press as { key: string }).key
+    const total = this.charge(2)
+    const landed = await this.session.call('hold', { key: name, ticks, tick })
+    ;(this.tape.events[landed.from] ??= []).push({ key: name, down: true })
+    ;(this.tape.events[landed.to] ??= []).push({ key: name, down: false })
+    this.events = total
+    return landed
+  }
+
+  // the run's event total after adding count, refused past the bound before anything is scheduled
+  private charge(count: number): number
+  {
+    try
+    {
+      return chargeTapeEvents(this.events, count, this.host.profile.maxEvents)
+    }
+    catch (error)
+    {
+      throw new RunnerError('over_budget', (error as Error).message)
+    }
   }
 
   private open(): void
@@ -259,13 +292,21 @@ export class DriveRun
     return { tick, done, stopped, rows: collected, rowCount }
   }
 
-  // the current schema v1 tape (key events paired into holds) & the exact per-tick one
-  effectiveTape(): { tape: TapeV1; events: TapeEventsV1 }
+  // the current schema v1 tape (key events paired into holds), the exact per-tick one & what v1 could not hold
+  effectiveTape(): {
+    tape: TapeV1
+    events: TapeEventsV1
+    unrepresented: TapeUnrepresentedV1[]
+  }
   {
-    return { tape: tapeFromEvents(this.tape), events: this.tape }
+    const options = tapeOptions(this.host.profile)
+    const { tape, unrepresented } = tapeFromEvents(this.tape, options)
+    // * a returned tape always normalizes, so it can be saved & run again
+    normalizeTape(tape, options)
+    return { tape, events: this.tape, unrepresented }
   }
 
-  async finish(): Promise<TapeTraceEndV1>
+  async finish(): Promise<TapeTraceEndV2>
   {
     if (this.finished) return this.finished
     try
@@ -273,6 +314,7 @@ export class DriveRun
       const {
         ticks,
         initial: _initial,
+        endpoint,
         ...finish
       } = await this.session.call('finish')
       await this.take(ticks)
@@ -283,10 +325,11 @@ export class DriveRun
       {
         if (name in this.state.vars) finalState[name] = this.state.vars[name]!
       }
-      const record: TapeTraceEndV1 = {
+      const record: TapeTraceEndV2 = {
         kind: 'end',
         rows: this.digest.rows,
         lastTick: this.digest.lastTick,
+        endpoint,
         tape: this.tape,
         finish,
         traceSha256: this.digest.digest(),
@@ -295,7 +338,7 @@ export class DriveRun
         externalRequests: this.host.externalRequests,
         expect: this.expect.end(),
       }
-      await this.writer?.end(record)
+      this.traceFileSha256 = (await this.writer?.end(record)) ?? null
       this.finished = record
       return record
     }
@@ -320,7 +363,8 @@ export class DriveRun
     const { url, width, height } = await session.call('canvas')
     await writeFile(
       path,
-      Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')
+      Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'),
+      { flag: 'wx' }
     )
     return { path, width, height }
   }

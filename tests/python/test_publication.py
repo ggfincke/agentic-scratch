@@ -1,5 +1,5 @@
 # tests/python/test_publication.py
-# low-level export identity & edit drift/receipt preservation
+# trace/compare output aliases, low-level export identity, & edit drift/receipt preservation
 
 import hashlib
 import json
@@ -17,7 +17,9 @@ from scratch_agent import Costume, Project, Sprite, pixel_art
 from scratch_agent._transport import ToolkitError
 from scratch_agent.blocks import go, when_green_flag
 from scratch_agent.build import AuthoringSession
+from scratch_agent.compare import compare_runs
 from scratch_agent.edit import EditSession, EditSourceChanged, RenameSprite
+from scratch_agent.runner import RunnerError, Tape, TapeRunner
 
 TOOLKIT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = TOOLKIT_ROOT / 'fixtures' / 'fixture.sb3'
@@ -77,6 +79,100 @@ def _minimal_project() -> Project:
 
 
 class PublicationPreservationTest(unittest.TestCase):
+    def test_trace_replay_and_compare_output_aliases_preserve_sentinels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            archive = scratch / 'fixture-a.sb3'
+            archive_b = scratch / 'fixture-b.sb3'
+            shutil.copyfile(FIXTURE, archive)
+            shutil.copyfile(FIXTURE, archive_b)
+            archive_link = scratch / 'fixture-link.sb3'
+            os.link(archive, archive_link)
+
+            tape_file = scratch / 'tape.json'
+            Tape(4).save(tape_file)
+            sentinel = scratch / 'sentinel.txt'
+            sentinel.write_bytes(b'caller-owned-sentinel\n')
+
+            archive_hash = _sha256(archive)
+            archive_b_hash = _sha256(archive_b)
+            tape_hash = _sha256(tape_file)
+            sentinel_hash = _sha256(sentinel)
+
+            with self.assertRaises(FileExistsError):
+                Tape(4).save(sentinel)
+            self.assertEqual(_sha256(sentinel), sentinel_hash)
+
+            with TapeRunner(TOOLKIT_ROOT, timeout=TIMEOUT_S) as runner:
+                for target in (archive, archive_link, tape_file, sentinel):
+                    with self.assertRaises(RunnerError) as refused:
+                        runner.run(archive, tape_file, out=target)
+                    self.assertEqual(refused.exception.code, 'output_exists')
+
+                # direct host call verifies server-side exclusive TraceWriter.reserve too
+                with self.assertRaises(RunnerError) as host_run:
+                    runner.call('run', archive=str(archive), tape=Tape(4).to_json(), out=str(archive))
+                self.assertEqual(host_run.exception.code, 'output_exists')
+
+                with runner.open(archive) as session:
+                    for target in (archive, sentinel):
+                        with self.assertRaises(RunnerError) as live_refused:
+                            session.start(Tape(4), trace=target)
+                        self.assertEqual(live_refused.exception.code, 'output_exists')
+                    with self.assertRaises(RunnerError) as shot_refused:
+                        session.screenshot(archive)
+                    self.assertEqual(shot_refused.exception.code, 'output_exists')
+
+                recorded_trace = scratch / 'recorded.jsonl'
+                runner.run(archive, tape_file, out=recorded_trace)
+                trace_hash = _sha256(recorded_trace)
+                trace_link = scratch / 'recorded-link.jsonl'
+                os.link(recorded_trace, trace_link)
+
+                for target in (recorded_trace, trace_link, archive, sentinel):
+                    with self.assertRaises(RunnerError) as replay_refused:
+                        runner.replay(recorded_trace, archive=archive, out=target)
+                    self.assertEqual(replay_refused.exception.code, 'output_exists')
+
+                with self.assertRaises(RunnerError) as host_replay:
+                    runner.call(
+                        'replay',
+                        trace=str(recorded_trace),
+                        archive=str(archive),
+                        out=str(recorded_trace),
+                    )
+                self.assertEqual(host_replay.exception.code, 'output_exists')
+
+                fresh_replay = scratch / 'replayed.jsonl'
+                replayed = runner.replay(recorded_trace, out=fresh_replay)
+                self.assertTrue(replayed['identical'])
+                self.assertTrue(fresh_replay.is_file())
+
+                for target in (archive, archive_link, tape_file, sentinel):
+                    with self.assertRaises(FileExistsError):
+                        compare_runs(runner, archive, tape_file, compare=archive_b, out=target)
+                    self.assertFalse(Path(f'{target}.a.trace.jsonl').exists())
+                    self.assertFalse(Path(f'{target}.b.trace.jsonl').exists())
+
+                # pre-existing derived sidecar stops comparison before creating sibling outputs
+                cmp_out = scratch / 'cmp.json'
+                sidecar_a = Path(f'{cmp_out}.a.trace.jsonl')
+                sidecar_a.write_bytes(b'existing-sidecar-sentinel\n')
+                sidecar_hash = _sha256(sidecar_a)
+                with self.assertRaises(FileExistsError):
+                    compare_runs(runner, archive, tape_file, compare=archive_b, out=cmp_out)
+                self.assertEqual(_sha256(sidecar_a), sidecar_hash)
+                self.assertFalse(cmp_out.exists())
+                self.assertFalse(Path(f'{cmp_out}.b.trace.jsonl').exists())
+
+            self.assertEqual(_sha256(archive), archive_hash)
+            self.assertEqual(_sha256(archive_link), archive_hash)
+            self.assertEqual(_sha256(archive_b), archive_b_hash)
+            self.assertEqual(_sha256(tape_file), tape_hash)
+            self.assertEqual(_sha256(sentinel), sentinel_hash)
+            self.assertEqual(_sha256(recorded_trace), trace_hash)
+            self.assertEqual(_sha256(trace_link), trace_hash)
+
     def test_low_level_export_checks_accepted_build_and_digest_before_shortcut(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)

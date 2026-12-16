@@ -75,6 +75,9 @@ export type TapePageProfileV1 = Omit<ReplayProfileV1, 'extensions'> & {
 export type ReplayProfileInputV1 = Partial<ReplayProfileV1> &
   Pick<ReplayProfileV1, 'id' | 'settingsMarker'>
 
+// the widest stage side an archive or default settings may name, the edit admission's png side cap
+export const MAX_TAPE_STAGE_SIDE = 4096
+
 // TurboWarp's settings comment marker & the settings it gives a project that never wrote one (vanilla Scratch)
 export const TURBOWARP_SETTINGS_MARKER = ' // _twconfig_'
 export const SCRATCH_DEFAULT_SETTINGS: Readonly<TapeArchiveSettingsV1> =
@@ -146,12 +149,15 @@ function checkDefaultSettings(value: unknown): TapeArchiveSettingsV1 | null
     !isObject(value) ||
     !positiveInteger(value.width) ||
     !positiveInteger(value.height) ||
+    value.width > MAX_TAPE_STAGE_SIDE ||
+    value.height > MAX_TAPE_STAGE_SIDE ||
     typeof value.framerate !== 'number' ||
+    !Number.isFinite(value.framerate) ||
     !(value.framerate >= 0)
   )
   {
     fail(
-      'defaultSettings needs positive integer width & height and a framerate of 0 or more'
+      `defaultSettings needs integer width & height of 1 to ${MAX_TAPE_STAGE_SIDE} and a finite framerate of 0 or more`
     )
   }
   return { ...(value as TapeArchiveSettingsV1) }

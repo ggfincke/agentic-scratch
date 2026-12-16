@@ -260,6 +260,29 @@ function renamedExpect(
   )
 }
 
+// charges added events against a run's cumulative event bound, refusing before anything is scheduled
+export function chargeTapeEvents(
+  count: number,
+  added: number,
+  maxEvents = DEFAULT_MAX_TAPE_EVENTS
+): number
+{
+  const total = count + added
+  if (total > maxEvents)
+  {
+    throw new Error(`Tape holds more than ${maxEvents} events`)
+  }
+  return total
+}
+
+// every scheduled event in a per-tick tape, each counted once
+export function countTapeEvents(tape: TapeEventsV1): number
+{
+  let count = 0
+  for (const list of Object.values(tape.events)) count += list.length
+  return count
+}
+
 // validates a schema v1 tape & lays its events out by tick, in input order
 export function normalizeTape(
   tape: unknown,
@@ -296,10 +319,7 @@ export function normalizeTape(
       {
         throw new Error(`Tape event tick outside 1..${ticks}`)
       }
-      if (++count > maxEvents)
-      {
-        throw new Error(`Tape holds more than ${maxEvents} events`)
-      }
+      count = chargeTapeEvents(count, 1, maxEvents)
       ;(events[tick] ??= []).push(event)
     }
   }
@@ -349,16 +369,95 @@ export function validateEvents(
   })
 }
 
-// a schema v1 tape that replays the given per-tick events (key presses pair up into holds; a press never released
-// is held to the last tick, & a release w/ no press before it is dropped as the stub keyboard ignores it)
-export function tapeFromEvents(events: TapeEventsV1): TapeV1
+const PER_TICK_FIELDS = new Set(['ticks', 'events', 'expect', 'localStorage'])
+
+// validates an already per-tick tape (a trace's effective tape) under the same bounds & event charge as schema v1
+export function normalizeTapeEvents(
+  tape: unknown,
+  options: NormalizeTapeOptionsV1 = {}
+): TapeEventsV1
 {
+  const maxTicks = options.maxTicks ?? DEFAULT_MAX_TAPE_TICKS
+  const maxEvents = options.maxEvents ?? DEFAULT_MAX_TAPE_EVENTS
+  if (
+    !isObject(tape) ||
+    !Object.keys(tape).every((key) => PER_TICK_FIELDS.has(key)) ||
+    !Number.isInteger(tape.ticks) ||
+    (tape.ticks as number) < 1 ||
+    !isObject(tape.events)
+  )
+  {
+    throw new Error(
+      'A per-tick tape is {ticks, events, expect?, localStorage?}'
+    )
+  }
+  const ticks = tape.ticks as number
+  if (ticks > maxTicks)
+  {
+    throw new Error(`Tape runs ${ticks} ticks, past the ${maxTicks} bound`)
+  }
+  const events: Record<string, TapeEventV1[]> = {}
+  let count = 0
+  for (const [tick, list] of Object.entries(tape.events))
+  {
+    if (!insideTape(ticks, Number(tick)) || String(Number(tick)) !== tick)
+    {
+      throw new Error(`Tape event tick outside 1..${ticks}`)
+    }
+    // * the length is charged before the list is expanded, so an oversized list never validates
+    count = chargeTapeEvents(
+      count,
+      Array.isArray(list) ? list.length : 0,
+      maxEvents
+    )
+    events[tick] = validateEvents(list, options)
+  }
+  if (tape.localStorage !== undefined && !isObject(tape.localStorage))
+  {
+    throw new Error("A tape's localStorage is a JSON object of saved values")
+  }
+  return {
+    ticks,
+    events,
+    ...(tape.localStorage === undefined
+      ? {}
+      : { localStorage: tape.localStorage as Record<string, unknown> }),
+    expect: renamedExpect(tape, ticks, (key) => key),
+  }
+}
+
+// a key transition schema v1 cannot hold: a press & release on one tick, or a press whose release would pass the
+// tick or event bound
+export interface TapeUnrepresentedV1
+{
+  key: string
+  tick: number
+  reason: 'same-tick' | 'held-past-bound'
+}
+
+export interface TapeFromEventsV1
+{
+  tape: TapeV1
+  // left out of tape, so its holds never stretch input into another frame
+  unrepresented: TapeUnrepresentedV1[]
+}
+
+// a schema v1 tape that replays the given per-tick events: key presses pair up into holds, a press still held at the
+// end holds one tick past it (so the last tick keeps it down), & a release w/ no press is dropped as the stub
+// keyboard ignores it; see TapeFromEventsV1.unrepresented for what v1 cannot express
+export function tapeFromEvents(
+  events: TapeEventsV1,
+  bounds: Pick<NormalizeTapeOptionsV1, 'maxTicks' | 'maxEvents'> = {}
+): TapeFromEventsV1
+{
+  const maxTicks = bounds.maxTicks ?? DEFAULT_MAX_TAPE_TICKS
+  const maxEvents = bounds.maxEvents ?? DEFAULT_MAX_TAPE_EVENTS
   const inputs: TapeInputV1[] = []
+  const unrepresented: TapeUnrepresentedV1[] = []
   const held = new Map<string, number>()
   const ticks = Object.keys(events.events)
     .map(Number)
     .sort((a, b) => a - b)
-  let last = events.ticks
   for (const tick of ticks)
   {
     for (const event of events.events[tick] ?? [])
@@ -378,6 +477,11 @@ export function tapeFromEvents(events: TapeEventsV1): TapeV1
       {
         if (!held.has(event.key)) held.set(event.key, tick)
       }
+      else if (held.get(event.key) === tick)
+      {
+        unrepresented.push({ key: event.key, tick, reason: 'same-tick' })
+        held.delete(event.key)
+      }
       else if (held.has(event.key))
       {
         inputs.push({ key: event.key, from: held.get(event.key)!, to: tick })
@@ -385,19 +489,31 @@ export function tapeFromEvents(events: TapeEventsV1): TapeV1
       }
     }
   }
+  // a held key's release is one more v1 event than its per-tick press, so each is charged before it lands
+  let count = inputs.reduce((sum, input) => sum + ('key' in input ? 2 : 1), 0)
+  const fits = events.ticks < maxTicks
+  let last = events.ticks
   for (const [key, from] of held)
   {
-    if (from >= last) last = from + 1
-    inputs.push({ key, from, to: last })
+    if (fits && count + 2 <= maxEvents)
+    {
+      last = events.ticks + 1
+      inputs.push({ key, from, to: last })
+      count += 2
+    }
+    else unrepresented.push({ key, tick: from, reason: 'held-past-bound' })
   }
   return {
-    schemaVersion: 1,
-    ticks: last,
-    inputs,
-    ...(events.localStorage === undefined
-      ? {}
-      : { localStorage: events.localStorage }),
-    ...(Object.keys(events.expect).length ? { expect: events.expect } : {}),
+    tape: {
+      schemaVersion: 1,
+      ticks: last,
+      inputs,
+      ...(events.localStorage === undefined
+        ? {}
+        : { localStorage: events.localStorage }),
+      ...(Object.keys(events.expect).length ? { expect: events.expect } : {}),
+    },
+    unrepresented,
   }
 }
 

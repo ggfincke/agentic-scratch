@@ -1,28 +1,44 @@
 // scripts/python/runner.ts
 // jsonl tape runner the python client drives: open archives, start, inject, advance, observe, run & replay tapes
 
-import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
 import {
   exactJson,
+  normalizeTapeEvents,
   parseExactJson,
   TapeHost,
+  TapeHostError,
   validateEvents,
   type ReplayProfileV1,
   type TapeHostSession,
   type TapeStartOptionsV1,
   type TapeStopWhenV1,
+  type TapeTraceHeaderV2,
+  type TapeTraceIdentityV2,
 } from '@scratch-agent/runner'
+import {
+  RESOURCE_PROFILE_NAMES_V1,
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 
 import {
   DriveRun,
   tapeEvents,
+  tapeOptions,
   traceCheck,
   type DriveSessionMeta,
 } from './runner-drive.js'
-import { bundleTapePage, loadReplayProfile } from './runner-page.js'
-import { openTrace } from './runner-trace.js'
+import {
+  bundleTapePage,
+  loadReplayProfile,
+  traceIdentity,
+} from './runner-page.js'
+import { openTrace, TraceWriter } from './runner-trace.js'
 import {
   controlLines,
   MAX_CONTROL_LINE_BYTES,
@@ -34,28 +50,46 @@ type Params = Record<string, unknown>
 
 interface OpenSession
 {
+  // the wire id: the first page's host id, kept across restarts so the client's handle holds
+  id: string
+  // the host session the wire id currently names; a restart swaps in a fresh one
   session: TapeHostSession
-  meta: DriveSessionMeta
+  meta: DriveSessionMeta & { archivePath: string }
+  allowNondeterministic: boolean
   run: DriveRun | null
+  // a start reached this page, so the next start opens a fresh one
+  used: boolean
+}
+
+// a trace this runner wrote, keyed by its file's content sha-256: the archive the run read
+interface RecordedTrace
+{
+  archivePath: string
+  archiveSha256: string
 }
 
 function usage(): never
 {
   throw new RunnerError(
     'bad_request',
-    'Use [--profile /abs/replay-profile.ts] [--spool /abs/dir] [--channel chrome] [--headed]'
+    `Use [--profile /abs/replay-profile.ts] [--resource-profile ${RESOURCE_PROFILE_NAMES_V1.join('|')}] [--spool /abs/dir] [--channel chrome] [--headed]`
   )
 }
 
-// w/o --profile the runner uses the toolkit's Scratch profile; w/o --spool it makes & removes its own spool dir
-function parseArgs(argv: string[]): {
+interface RunnerArgs
+{
   profile: string | null
+  resourceProfile: ResourceProfileNameV1
   spool: string | null
   channel?: string
   headless: boolean
 }
+
+// w/o --profile the runner uses the toolkit's Scratch profile; w/o --spool it makes & removes its own spool dir
+function parseArgs(argv: string[]): RunnerArgs
 {
   let profile: string | null = null
+  let resourceProfile: ResourceProfileNameV1 = 'standard'
   let spool: string | null = null
   let channel: string | undefined
   let headless = true
@@ -64,12 +98,68 @@ function parseArgs(argv: string[]): {
   {
     const flag = argv[i]
     if (flag === '--profile') profile = value(++i)
+    else if (flag === '--resource-profile')
+    {
+      const name = value(++i)
+      if (!(RESOURCE_PROFILE_NAMES_V1 as readonly string[]).includes(name))
+        usage()
+      resourceProfile = name as ResourceProfileNameV1
+    }
     else if (flag === '--spool') spool = resolve(value(++i))
     else if (flag === '--channel') channel = value(++i)
     else if (flag === '--headed') headless = false
     else usage()
   }
-  return { profile, spool, channel, headless }
+  return { profile, resourceProfile, spool, channel, headless }
+}
+
+// an archive's bytes, refused past maxBytes before any is read & refused if the file changes size mid-read
+async function readArchive(
+  path: string,
+  maxBytes: number
+): Promise<Uint8Array>
+{
+  const file = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)
+  )
+  try
+  {
+    const info = await file.stat()
+    if (!info.isFile())
+      throw new RunnerError('bad_archive', `Archive ${path} is not a file`)
+    if (info.size > maxBytes)
+    {
+      throw new RunnerError(
+        'too_large',
+        `Archive ${path} is ${info.size} bytes, past this resource profile's ${maxBytes}`
+      )
+    }
+    const bytes = new Uint8Array(info.size)
+    let filled = 0
+    while (filled < bytes.length)
+    {
+      const { bytesRead } = await file.read(
+        bytes,
+        filled,
+        bytes.length - filled,
+        filled
+      )
+      if (!bytesRead) break
+      filled += bytesRead
+    }
+    const after = await file.read(new Uint8Array(1), 0, 1, filled)
+    if (filled !== info.size || after.bytesRead)
+      throw new RunnerError(
+        'bad_archive',
+        `Archive ${path} changed while it was read`
+      )
+    return bytes
+  }
+  finally
+  {
+    await file.close()
+  }
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -178,11 +268,14 @@ function startOptions(value: unknown): TapeStartOptionsV1
 class Runner
 {
   private readonly sessions = new Map<string, OpenSession>()
+  private readonly recorded = new Map<string, RecordedTrace>()
 
   constructor(
     private readonly host: TapeHost,
     private readonly profile: ReplayProfileV1,
-    private readonly page: { sha256: string }
+    private readonly runtime: TapeTraceIdentityV2,
+    // the resource profile's archive budget, applied before any archive byte is read
+    private readonly maxArchiveBytes: number
   )
   {}
 
@@ -206,34 +299,66 @@ class Runner
   {
     return {
       profile: this.profile.id,
-      page: this.page.sha256,
-      browser: this.host.browserVersion(),
+      page: this.runtime.page,
+      browser: this.runtime.browser,
+      config: this.runtime.config,
     }
   }
 
-  async openSession(params: Params): Promise<OpenSession & { id: string }>
+  // a host page on a bounded read of the archive; expectedSha256 refuses other bytes before the page loads them
+  private async openPage(
+    meta: OpenSession['meta'],
+    allowNondeterministic: boolean,
+    expectedSha256?: string
+  ): Promise<TapeHostSession>
+  {
+    const archive = await readArchive(meta.archivePath, this.maxArchiveBytes)
+    const sha256 = createHash('sha256').update(archive).digest('hex')
+    if (expectedSha256 !== undefined && sha256 !== expectedSha256)
+    {
+      throw new RunnerError(
+        'archive_mismatch',
+        `Archive sha256 ${sha256} is not the expected ${expectedSha256}; a replay may pass compareArchive to compare them`
+      )
+    }
+    return this.host.openSession({
+      archive,
+      localStorage: meta.localStorage,
+      scale: meta.scale,
+      allowNondeterministic,
+      ...(expectedSha256 === undefined ? {} : { expectedSha256 }),
+    })
+  }
+
+  async openSession(
+    params: Params,
+    expectedSha256?: string
+  ): Promise<OpenSession>
   {
     const archivePath = resolve(text(params, 'archive'))
-    const archive = new Uint8Array(await readFile(archivePath))
     const localStorage = optionalObject(params, 'localStorage')
     const scale = optionalNumber(params, 'scale') ?? null
     if (scale !== null && !(scale > 0))
     {
       throw new RunnerError('bad_request', 'scale must be a positive number')
     }
-    const session = await this.host.openSession({
-      archive,
-      localStorage,
-      scale,
-      allowNondeterministic: params.allowNondeterministic === true,
-    })
+    const meta = { archivePath, localStorage, scale }
+    const allowNondeterministic = params.allowNondeterministic === true
+    const session = await this.openPage(
+      meta,
+      allowNondeterministic,
+      expectedSha256
+    )
     const open: OpenSession = {
+      id: session.id,
       session,
-      meta: { archivePath, localStorage, scale },
+      meta,
+      allowNondeterministic,
       run: null,
+      used: false,
     }
-    this.sessions.set(session.id, open)
-    return { ...open, id: session.id }
+    this.sessions.set(open.id, open)
+    return open
   }
 
   private async closeSession(id: string): Promise<void>
@@ -245,24 +370,67 @@ class Runner
     await open.session.close()
   }
 
+  // registers a finished run's trace file so a replay of exactly those bytes may omit its archive
+  private remember(open: OpenSession, run: DriveRun): void
+  {
+    if (run.traceFileSha256)
+    {
+      this.recorded.set(run.traceFileSha256, {
+        archivePath: open.meta.archivePath,
+        archiveSha256: run.session.sha256,
+      })
+    }
+  }
+
+  // * a page a start already reached keeps the project state its run left, so another start runs on a fresh page of
+  //   the same archive bytes; the current run & page stay live until the replacement has started
   private async startRun(open: OpenSession, params: Params): Promise<DriveRun>
   {
-    if (open.run) await open.run.abandon()
-    open.run = null
     const tape = tapeEvents(params.tape, this.profile)
+    const options = startOptions(params.options)
     const trace =
       params.trace === undefined || params.trace === null
         ? null
         : resolve(text(params, 'trace'))
-    open.run = await DriveRun.start({
-      host: this.host,
-      session: open.session,
-      meta: open.meta,
-      tape,
-      options: startOptions(params.options),
-      trace,
-    })
-    return open.run
+    const writer = trace ? await TraceWriter.reserve(trace) : null
+    let fresh: TapeHostSession | null = null
+    try
+    {
+      if (open.used)
+      {
+        fresh = await this.openPage(
+          open.meta,
+          open.allowNondeterministic,
+          open.session.sha256
+        )
+      }
+      open.used = true
+      const run = await DriveRun.start({
+        host: this.host,
+        session: fresh ?? open.session,
+        meta: open.meta,
+        tape,
+        options,
+        identity: this.runtime,
+        writer,
+      })
+      const replaced = fresh ? { session: open.session, run: open.run } : null
+      if (fresh) open.session = fresh
+      fresh = null
+      open.run = run
+      if (replaced)
+      {
+        await replaced.run?.abandon()
+        await replaced.session.close()
+      }
+      return run
+    }
+    catch (error)
+    {
+      await writer?.abandon()
+      await fresh?.close()
+      throw error
+    }
   }
 
   // a whole tape on a fresh session, its trace streamed to out
@@ -278,6 +446,7 @@ class Runner
       const run = await this.startRun(open, { ...params, trace: params.out })
       await run.advance({ until: tape.ticks, collect: false })
       const end = await run.finish()
+      this.remember(open, run)
       const { tape: _tape, ...summary } = end
       return {
         ...summary,
@@ -294,84 +463,144 @@ class Runner
     }
   }
 
-  // reruns a recorded trace's effective tape on its archive (or another) & compares rows as they stream
+  // * exact replay needs the recording's runtime: its profile, effective config, page bundle, browser & extension pins
+  private checkRuntime(header: TapeTraceHeaderV2): void
+  {
+    if (header.profile !== this.profile.id)
+    {
+      throw new RunnerError(
+        'profile_mismatch',
+        `The trace was recorded under profile ${header.profile}; this runner has ${this.profile.id}`
+      )
+    }
+    const recorded = header.identity
+    const checks: Array<[string, unknown, unknown]> = [
+      ['config', recorded.config, this.runtime.config],
+      [
+        'extension',
+        exactJson(Object.entries(recorded.extensions).sort()),
+        exactJson(Object.entries(this.runtime.extensions).sort()),
+      ],
+      ['page', recorded.page, this.runtime.page],
+      ['browser', recorded.browser, this.runtime.browser],
+    ]
+    for (const [field, was, is] of checks)
+    {
+      if (was !== is)
+      {
+        throw new RunnerError(
+          `${field}_mismatch`,
+          `The trace's ${field} identity differs from this runner's, so it cannot replay exactly`
+        )
+      }
+    }
+  }
+
+  // * the archive is the operator's explicit one, or for a trace this runner itself wrote (matched by its bytes) the
+  //   archive that run read; a trace's own archive path is never followed
+  private async replayArchive(
+    params: Params,
+    reader: Awaited<ReturnType<typeof openTrace>>
+  ): Promise<string>
+  {
+    if (params.archive !== undefined && params.archive !== null)
+      return resolve(text(params, 'archive'))
+    const recorded = this.recorded.get(await reader.contentSha256())
+    if (!recorded || recorded.archiveSha256 !== reader.header.archive.sha256)
+    {
+      throw new RunnerError(
+        'bad_request',
+        'Pass archive: only a trace this runner recorded may omit it'
+      )
+    }
+    return recorded.archivePath
+  }
+
+  // reruns a recorded trace's effective tape on an authorized archive to its realized endpoint & compares rows
   private async replay(params: Params)
   {
     const reader = await openTrace(resolve(text(params, 'trace')))
     try
     {
       const { header, end } = reader
-      // * a trace replays only under the profile that recorded it (keys, extensions, clock & settings rules)
-      if (header.profile !== this.profile.id)
-      {
-        throw new RunnerError(
-          'profile_mismatch',
-          `The trace was recorded under profile ${header.profile}; this runner has ${this.profile.id}`
-        )
-      }
-      const archive =
-        typeof params.archive === 'string'
-          ? params.archive
-          : header.archive.path
-      if (!archive)
-        throw new RunnerError(
-          'bad_request',
-          'The trace names no archive; pass archive'
-        )
-      const open = await this.openSession({
-        archive,
-        localStorage: header.localStorage,
-        scale: header.scale,
-        allowNondeterministic: params.allowNondeterministic,
+      this.checkRuntime(header)
+      // events already use resolved keys & the final frame may cross the planned horizon
+      const tape = normalizeTapeEvents(end.tape, {
+        ...tapeOptions(this.profile),
+        keys: {},
       })
+      const options = startOptions(header.options)
+      const archive = await this.replayArchive(params, reader)
+      const compareArchive = params.compareArchive === true
+      const out = typeof params.out === 'string' ? resolve(params.out) : null
+      const writer = out ? await TraceWriter.reserve(out) : null
+      let open: OpenSession | null = null
       try
       {
+        open = await this.openSession(
+          {
+            archive,
+            localStorage: header.localStorage,
+            scale: header.scale,
+            allowNondeterministic: params.allowNondeterministic,
+          },
+          compareArchive ? undefined : header.archive.sha256
+        )
+        open.used = true
         const archiveChanged = open.session.sha256 !== header.archive.sha256
-        if (archiveChanged && params.compareArchive !== true)
+        if (archiveChanged && !compareArchive)
         {
           throw new RunnerError(
             'archive_mismatch',
-            `Archive sha256 ${open.session.sha256} is not the trace's ${header.archive.sha256}; pass compareArchive to compare them`
+            `Archive sha256 ${open.session.sha256} is not the trace's ${String(header.archive.sha256)}; pass compareArchive to compare them`
           )
         }
         const check = traceCheck(reader)
-        open.run = await DriveRun.start({
+        const run = await DriveRun.start({
           host: this.host,
           session: open.session,
           meta: open.meta,
-          tape: end.tape,
-          options: header.options,
-          trace: typeof params.out === 'string' ? resolve(params.out) : null,
+          tape,
+          options,
+          identity: this.runtime,
+          writer,
           check,
         })
-        if (exactJson(open.run.initial) !== exactJson(header.initial))
+        open.run = run
+        if (exactJson(run.initial) !== exactJson(header.initial))
         {
           check.verdict.identical = false
           check.verdict.firstDifference = {
             tick: 0,
             field: 'initial',
             expected: header.initial,
-            actual: open.run.initial,
+            actual: run.initial,
           }
         }
         const full = params.full === true
-        await open.run.advance({
-          until: end.tape.ticks,
+        // * the recording's realized endpoint, not its planned horizon, so an early stop (even at 0) replays as one
+        await run.advance({
+          until: end.endpoint,
           collect: false,
           halt: () => !full && check.verdict.firstDifference !== null,
         })
-        const replayed = await open.run.finish()
-        const sameDigest = replayed.traceSha256 === end.traceSha256
-        if (check.verdict.identical && !sameDigest)
+        const replayed = await run.finish()
+        this.remember(open, run)
+        const differ = (field: string, expected: unknown, actual: unknown) =>
         {
+          if (!check.verdict.identical) return
           check.verdict.identical = false
           check.verdict.firstDifference = {
-            tick: replayed.lastTick,
-            field: 'traceSha256',
-            expected: end.traceSha256,
-            actual: replayed.traceSha256,
+            tick: replayed.endpoint,
+            field,
+            expected,
+            actual,
           }
         }
+        if (replayed.endpoint !== end.endpoint)
+          differ('endpoint', end.endpoint, replayed.endpoint)
+        if (replayed.traceSha256 !== end.traceSha256)
+          differ('traceSha256', end.traceSha256, replayed.traceSha256)
         const { tape: _tape, ...summary } = replayed
         return {
           ...check.verdict,
@@ -380,19 +609,25 @@ class Runner
             traceSha256: end.traceSha256,
             rows: end.rows,
             lastTick: end.lastTick,
+            endpoint: end.endpoint,
           },
           summary,
           identity: this.identity(),
         }
       }
+      catch (error)
+      {
+        await writer?.abandon()
+        throw error
+      }
       finally
       {
-        await this.closeSession(open.id)
+        if (open) await this.closeSession(open.id)
       }
     }
     finally
     {
-      reader.close()
+      await reader.close()
     }
   }
 
@@ -430,6 +665,23 @@ class Runner
           tick: await run.inject(optionalNumber(params, 'tick'), events),
         }
       }
+      case 'hold':
+      {
+        const { run } = this.running(params)
+        const ticks = params.ticks
+        if (!Number.isInteger(ticks) || (ticks as number) < 1)
+        {
+          throw new RunnerError(
+            'bad_request',
+            'ticks must be a positive integer'
+          )
+        }
+        return run.hold(
+          text(params, 'key'),
+          ticks as number,
+          optionalNumber(params, 'tick')
+        )
+      }
       case 'advance':
       {
         const { run } = this.running(params)
@@ -442,8 +694,9 @@ class Runner
       }
       case 'finish':
       {
-        const { run } = this.running(params)
+        const { open, run } = this.running(params)
         const { tape: _tape, ...end } = await run.finish()
+        this.remember(open, run)
         return end
       }
       case 'tape':
@@ -556,7 +809,7 @@ function errorReply(id: unknown, error: unknown, host: TapeHost | null)
 {
   const lost = host?.lost
   const code =
-    error instanceof RunnerError
+    error instanceof RunnerError || error instanceof TapeHostError
       ? error.code
       : lost
         ? 'browser_lost'
@@ -579,8 +832,14 @@ async function main(): Promise<void>
     pageScript: page.script,
     channel: args.channel,
     headless: args.headless,
+    resourceProfile: args.resourceProfile,
   })
-  const runner = new Runner(host, profile, page)
+  const runner = new Runner(
+    host,
+    profile,
+    traceIdentity(profile, page, host.browserVersion()),
+    resourceProfileV1(args.resourceProfile).archiveDefaults.maxCompressedBytes
+  )
   let unclosed: string | null
   try
   {

@@ -3,6 +3,7 @@
 
 import * as ScaffoldingNS from '@turbowarp/scaffolding'
 
+import { fetchProjectParts } from './project-parts.js'
 import type { TapePageProfileV1 } from './tape-profile.js'
 import { createTapeSession } from './tape-session.js'
 import type { TapeScaffoldingCtor } from './tape-stepper.js'
@@ -11,6 +12,7 @@ import {
   installTapePad,
   loadTapeArchive,
   scanTapeArchive,
+  tapeClockOf,
 } from './tape-stepper.js'
 
 const namespace = ScaffoldingNS as unknown as {
@@ -42,14 +44,19 @@ async function main(): Promise<void>
   // * the stub pad replaces navigator.getGamepads before the gamepad extension loads
   const pad = installTapePad(profile)
   const Scaffolding = namespace.Scaffolding ?? namespace.default!
-  const bytes = await (await fetchOk(archive)).arrayBuffer()
+  // the host serves only this context's archive, in parts under chromium's devtools message cap
+  const bytes = await fetchProjectParts(archive)
   const { vm, settings } = await loadTapeArchive(
     Scaffolding,
     bytes,
     document.getElementById('app')!,
     profile
   )
-  const { listFields, refusals } = scanTapeArchive(vm, profile)
+  const { listFields, refusals } = scanTapeArchive(
+    vm,
+    profile,
+    tapeClockOf(settings)
+  )
   if (refusals.length && query.get('nondeterministic') !== '1')
   {
     throw new Error(
@@ -57,6 +64,12 @@ async function main(): Promise<void>
     )
   }
   const stepper = createTapeStepper(vm, settings, profile, pad)
+  // the host's call deadline or cancel stops the run loop at its next step
+  Object.defineProperty(window, 'scratchAgentTapeCancel', {
+    value: (reason: string) => stepper.cancel(String(reason)),
+    writable: false,
+    configurable: false,
+  })
   const api = createTapeSession({
     vm,
     settings,

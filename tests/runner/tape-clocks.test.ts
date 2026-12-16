@@ -1,13 +1,24 @@
 // tests/runner/tape-clocks.test.ts
-// fixed 30, fixed 60 & display-rate stepping apply a tape's inputs in the same logical tick order
+// every clock applies a tape's inputs in one tick order; bad clocks, wall-clock reads & over-budget tapes are refused
 /// <reference lib="dom" />
 
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 
 import type { TapeEventV1 } from '../../packages/runner/src/browser/tape.js'
+import {
+  countTapeEvents,
+  normalizeTape,
+  normalizeTapeEvents,
+  tapeFromEvents,
+} from '../../packages/runner/src/browser/tape.js'
 import type { TapePageProfileV1 } from '../../packages/runner/src/browser/tape-profile.js'
-import { createTapeStepper } from '../../packages/runner/src/browser/tape-stepper.js'
+import {
+  createTapeStepper,
+  scanTapeArchive,
+  tapeArchiveSettings,
+  TapeArchiveError,
+} from '../../packages/runner/src/browser/tape-stepper.js'
 import type {
   TapePad,
   TapeSchedule,
@@ -303,4 +314,165 @@ test('fixed 30 equals fixed 60 w/ each even tick folded onto its step start', ()
   const reference = run({ framerate: 60 }, folded)
   assert.deepEqual(log.views, reference.views)
   assert.deepEqual(log.io, reference.io)
+})
+
+const MARKER = ' // _twconfig_'
+const archiveRefusal = (error: unknown) =>
+  error instanceof TapeArchiveError && error.code === 'archive_invalid'
+
+function stageWith(settings: unknown): Pick<TapeTarget, 'comments'>
+{
+  return { comments: { c: { text: `${JSON.stringify(settings)}${MARKER}` } } }
+}
+
+function stepperAt(framerate: number)
+{
+  const log: RunLog = {
+    views: [],
+    io: [],
+    applies: [],
+    returns: [],
+    frameTicks: [],
+  }
+  const state = { connected: false, buttons: [0], axes: [0], timestamp: 0 }
+  const pad: TapePad = { state, reset: () => undefined, native: () => [] }
+  const { vm } = fakeGame({ framerate: 60 }, log, pad)
+  return createTapeStepper(
+    vm,
+    { width: 480, height: 360, framerate },
+    PROFILE,
+    pad
+  )
+}
+
+test('archive clocks refuse rates & stages that cannot step forward', () =>
+{
+  const stage = { width: 480, height: 360 }
+  for (const framerate of [0, 30, 60])
+  {
+    const settings = tapeArchiveSettings(
+      stageWith({ ...stage, framerate }),
+      MARKER
+    )
+    assert.equal(settings.framerate, framerate)
+  }
+  const refused: unknown[] = [
+    { ...stage, framerate: -30 },
+    { ...stage, framerate: '30' },
+    { ...stage, framerate: null },
+    { width: 0, height: 360, framerate: 30 },
+    { width: 4097, height: 360, framerate: 30 },
+    { width: 480, height: 1.5, framerate: 30 },
+    [480, 360, 30],
+  ]
+  for (const settings of refused)
+  {
+    assert.throws(
+      () => tapeArchiveSettings(stageWith(settings), MARKER),
+      archiveRefusal,
+      JSON.stringify(settings)
+    )
+  }
+  // a fixed clock moves 1 to tickRate whole ticks per step; 0 is the display-rate clock
+  for (const framerate of [0, 1, 20, 30, 60]) stepperAt(framerate)
+  for (const framerate of [-30, 7, 45, 120, 0.5])
+  {
+    assert.throws(() => stepperAt(framerate), archiveRefusal, `${framerate}`)
+  }
+})
+
+// a project of one stage holding these blocks, scanned under the fixture profile's 'clock' timer procedure
+function refusals(
+  blocks: Record<string, unknown>,
+  clock: 'tick' | 'real'
+): string[]
+{
+  const vm = {
+    toJSON: () => JSON.stringify({ targets: [{ name: 'Stage', blocks }] }),
+  } as unknown as TapeVm
+  return scanTapeArchive(vm, PROFILE, clock).refusals
+}
+
+function block(opcode: string, parent: string | null, extra = {})
+{
+  return { opcode, parent, inputs: {}, fields: {}, ...extra }
+}
+
+function timerIn(proccode: string): Record<string, unknown>
+{
+  return {
+    def: block('procedures_definition', null, {
+      inputs: { custom_block: [1, 'proto'] },
+    }),
+    proto: block('procedures_prototype', 'def', { mutation: { proccode } }),
+    timer: block('sensing_timer', 'def'),
+  }
+}
+
+test('strict runs refuse calendar reads & timer reads outside the active display clock', () =>
+{
+  const calendar = {
+    hat: block('event_whenflagclicked', null),
+    days: block('sensing_dayssince2000', 'hat'),
+  }
+  for (const clock of ['tick', 'real'] as const)
+  {
+    assert.deepEqual(refusals(calendar, clock), [
+      'sensing_dayssince2000 in Stage',
+    ])
+  }
+  assert.deepEqual(refusals(timerIn('clock'), 'tick'), [])
+  assert.deepEqual(refusals(timerIn('clock'), 'real'), [
+    'sensing_timer in Stage (clock)',
+  ])
+  assert.deepEqual(refusals(timerIn('other'), 'tick'), [
+    'sensing_timer in Stage (other)',
+  ])
+  const cycle = {
+    a: block('sensing_timer', 'b'),
+    b: block('control_if', 'a'),
+  }
+  const orphan = { a: block('sensing_timer', 'gone') }
+  for (const blocks of [cycle, orphan])
+  {
+    assert.throws(() => refusals(blocks, 'tick'), archiveRefusal)
+  }
+})
+
+test('schema v1 & per-tick tapes charge the same event budget', () =>
+{
+  const bound = { maxEvents: 4 }
+  // two holds expand to four events, exactly the bound
+  const atLimit = {
+    schemaVersion: 1,
+    ticks: 12,
+    inputs: [
+      { key: 'right', from: 2, to: 4 },
+      { key: 'left', from: 5, to: 7 },
+    ],
+  }
+  const perTick = normalizeTape(atLimit, bound)
+  assert.equal(countTapeEvents(perTick), 4)
+  assert.deepEqual(normalizeTapeEvents(perTick, bound), perTick)
+  // the v1 tape a run reports for its events normalizes back under the same bound
+  const reported = tapeFromEvents(perTick, bound)
+  assert.deepEqual(reported.unrepresented, [])
+  assert.deepEqual(normalizeTape(reported.tape, bound).events, perTick.events)
+
+  const over = {
+    ...atLimit,
+    inputs: [...atLimit.inputs, { tick: 8, set: { speed: 1 } }],
+  }
+  const overPerTick = {
+    ...perTick,
+    events: { ...perTick.events, 8: [{ set: { speed: 1 } }] },
+  }
+  assert.throws(() => normalizeTape(over, bound), /more than 4 events/)
+  assert.throws(
+    () => normalizeTapeEvents(overPerTick, bound),
+    /more than 4 events/
+  )
+  // an oversized list is charged before its entries are read
+  const junk = { ticks: 12, events: { 1: [0, 0, 0, 0, 0] } }
+  assert.throws(() => normalizeTapeEvents(junk, bound), /more than 4 events/)
 })

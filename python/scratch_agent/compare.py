@@ -18,7 +18,15 @@ from itertools import batched
 from pathlib import Path
 from typing import Any, Protocol
 
-from .runner import Tape, TapeRunner, TraceFile
+from .runner import (
+    Tape,
+    TapeRunner,
+    TraceFile,
+    _aliases_input,
+    _output_path,
+    _write_exclusive_bytes,
+    _write_exclusive_text,
+)
 
 IGNORE_KINDS = frozenset({'list', 'render', 'picture', 'snapshot', 'storage'})
 RENAME_KINDS = ('variables', 'lists', 'targets', 'broadcasts', 'procedures')
@@ -28,9 +36,38 @@ NEIGHBOURS = {
     8: ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)),
 }
 _INDEX_KEY = re.compile(r'0|[1-9]\d*')
+_DIFF_KIND_ORDER = {
+    'alignment': 0,
+    'coverage': 1,
+    'expect': 2,
+    'variable': 3,
+    'list': 4,
+    'render': 5,
+    'picture': 6,
+    'snapshot': 7,
+    'snapshot-tie': 8,
+    'snapshot-tie-cap': 9,
+    'storage': 10,
+}
 
 type Row = dict[str, Any]
 type State = dict[str, dict[str, Any]]
+
+
+def _diff_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Deterministic total ordering across all difference kinds before applying max_differences."""
+    tick = item.get('tick')
+    return (
+        1 if tick is None else 0,
+        0 if tick is None else tick,
+        _DIFF_KIND_ORDER.get(str(item.get('kind', '')), 99),
+        '' if item.get('name') is None else str(item.get('name')),
+        -1 if item.get('layer') is None else int(item['layer']),
+        '' if item.get('reason') is None else str(item.get('reason')),
+        '' if item.get('side') is None else str(item.get('side')),
+        '' if item.get('run') is None else str(item.get('run')),
+        -1 if item.get('bTick') is None else int(item['bTick']),
+    )
 
 
 class CompareError(ValueError):
@@ -327,13 +364,28 @@ class Comparison:
             'samples': 0, 'ties': 0, 'run': 0, 'longest': 0, 'longestEnd': None, 'camera': None,
         }
         self._touched: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
-        self._last_b: Row | None = None
         self.passed = 0
+        self._compared_frames = 0
+        self._frames_a = 0
+        self._frames_b = 0
+        self._midframes_a = 0
+        self._midframes_b = 0
+        self._first_tick_a: int | None = None
+        self._last_tick_a: int | None = None
+        self._shift_leading_b = 0
+        self._shift_trailing_a = 0
+        self._unmatched_gaps_a = 0
+        self._unmatched_gaps_b = 0
+        self._unmatched_tails_a = 0
+        self._unmatched_tails_b = 0
+        self._stopped_early = False
         # tick 0 compares every initial name & has no render row
-        for kind, label in (('vars', 'variable'), ('lists', 'list')):
-            if kind == 'vars' or ('list' not in self._skip and (self.counts is not None or not self.found)):
-                left, right = self._sa[kind], self._sb[kind]
-                self._compare(label, 0, left, right, self._names(left, right, 0))
+        tick_found: list[dict[str, Any]] = []
+        self._compare('variable', 0, self._sa['vars'], self._sb['vars'], self._names(self._sa['vars'], self._sb['vars'], 0), tick_found)
+        if 'list' not in self._skip and (self.counts is not None or not tick_found):
+            self._compare('list', 0, self._sa['lists'], self._sb['lists'], self._names(self._sa['lists'], self._sb['lists'], 0), tick_found)
+        if tick_found:
+            self._commit_found(tick_found)
         self._count_differing()
         # * a name skipped at tick 0 is compared at the first compared tick even when no run writes it
         for name in self._initial_only:
@@ -344,6 +396,36 @@ class Comparison:
     @property
     def stopped(self) -> bool:
         return self.counts is None and bool(self.found)
+
+    def _can_collect_tick(self, tick: int) -> bool:
+        if len(self.found) < self.max:
+            return True
+        last_tick = self.found[-1].get('tick')
+        return last_tick is None or tick <= last_tick
+
+    def _commit_found(self, items: Sequence[dict[str, Any]]) -> None:
+        if not items:
+            return
+        merged = sorted([*self.found, *items], key=_diff_sort_key)
+        self.found = merged[: self.max]
+
+    def _coverage(self) -> dict[str, Any]:
+        return {
+            'comparedFrames': self._compared_frames,
+            'framesA': self._frames_a,
+            'framesB': self._frames_b,
+            'midframesA': self._midframes_a,
+            'midframesB': self._midframes_b,
+            'firstTickA': self._first_tick_a,
+            'lastTickA': self._last_tick_a,
+            'shiftEdgeLeadingB': self._shift_leading_b,
+            'shiftEdgeTrailingA': self._shift_trailing_a,
+            'unmatchedGapsA': self._unmatched_gaps_a,
+            'unmatchedGapsB': self._unmatched_gaps_b,
+            'unmatchedTailsA': self._unmatched_tails_a,
+            'unmatchedTailsB': self._unmatched_tails_b,
+            'stoppedEarly': self._stopped_early,
+        }
 
     def kept(self, name: str) -> bool:
         return name not in self._ignored and not (self._pattern and self._pattern.search(name))
@@ -364,8 +446,15 @@ class Comparison:
                 self.counts[key] = self.counts.get(key, 0) + 1
 
     def _compare(
-        self, kind: str, tick: int, left: Mapping[str, Any], right: Mapping[str, Any], names: Iterable[str]
+        self,
+        kind: str,
+        tick: int,
+        left: Mapping[str, Any],
+        right: Mapping[str, Any],
+        names: Iterable[str],
+        bucket: list[dict[str, Any]],
     ) -> None:
+        collect = self._can_collect_tick(tick)
         for name in names:
             if kind == 'variable' and name in self.sound_chains:
                 continue
@@ -373,20 +462,22 @@ class Comparison:
             same = (name in left) == (name in right) and same_value(a, b)
             if self.counts is not None:
                 self._mark(name + ' (list)' if kind == 'list' else name, same)
-            if not same and len(self.found) < self.max:
-                self.found.append({'tick': tick, 'kind': kind, 'name': name, 'a': a, 'b': b})
-                if self.max == 1:
-                    return
+            if not same and collect:
+                bucket.append({'tick': tick, 'kind': kind, 'name': name, 'a': a, 'b': b})
 
     def push(self, run: int, rows: Sequence[Row], *, tick: int | None = None, done: bool = False) -> None:
         """Hands over run 0 (a) or 1 (b)'s next rows, the tick its page has recorded to & whether it has ended."""
         side = (self._a, self._b)[run]
+        if self.stopped and rows:
+            self._stopped_early = True
         for row in rows:
             if not self.stopped:
                 side.rows.append(row)
             side.finals.update(row.get('v') or {})
             side.last = row['t']
-        side.recorded = tick if tick is not None else side.last
+        recorded = tick if tick is not None else side.last
+        if recorded > side.recorded:
+            side.recorded = recorded
         side.done = side.done or done
 
     def _fold(self, state: State, values: Mapping[str, Any] | None, lists: Mapping[str, Any] | None) -> None:
@@ -395,53 +486,129 @@ class Comparison:
         self._touched[0].update(values or {})
         self._touched[1].update(lists or {})
 
+    def _record_alignment(self, tick: int, reason: str, side: str, b_tick: int) -> None:
+        if self.counts is not None:
+            self.counts['alignment'] = self.counts.get('alignment', 0) + 1
+        if self._can_collect_tick(tick):
+            record = {
+                'tick': tick,
+                'kind': 'alignment',
+                'reason': reason,
+                'side': side,
+                'bTick': b_tick,
+                'name': None,
+                'a': tick if side == 'a' else None,
+                'b': b_tick if side == 'b' else None,
+            }
+            self._commit_found([record])
+
+    def _consume_unmatched_b(self, row_b: Row, reason: str) -> None:
+        self._fold(self._sb, _renamed(self._vars_b, row_b.get('v')), _renamed(self._lists_b, row_b.get('l')))
+        if 'm' in row_b:
+            self._midframes_b += 1
+            return
+        self._frames_b += 1
+        t_b = row_b['t']
+        if t_b <= self.shift:
+            self._shift_leading_b += 1
+            return
+        if reason == 'unmatched_gap':
+            self._unmatched_gaps_b += 1
+        else:
+            self._unmatched_tails_b += 1
+        self._record_alignment(t_b - self.shift, reason, 'b', t_b)
+
+    def _handle_missing_partner_a(self, tick: int, target: int) -> None:
+        b = self._b
+        b_end = max(b.recorded, b.last)
+        if b.rows or not b.done or target <= b_end:
+            self._unmatched_gaps_a += 1
+            self._record_alignment(tick, 'unmatched_gap', 'a', target)
+            return
+        if self.shift > 0 and tick <= b_end:
+            self._shift_trailing_a += 1
+            return
+        self._unmatched_tails_a += 1
+        self._record_alignment(tick, 'unmatched_tail', 'a', target)
+
     def step(self) -> None:
-        """Compares every run-a row whose partner rows have all arrived; midframe rows fold only."""
+        """Streams aligned pairs & flags unmatched gaps/tails outside intentional shift edges."""
         a, b = self._a, self._b
         while a.rows and not self.stopped:
-            row_a, tick = a.rows[0], a.rows[0]['t']
-            if not b.done and b.recorded < tick + self.shift:
+            row_a = a.rows[0]
+            tick = row_a['t']
+            if 'm' in row_a:
+                a.rows.popleft()
+                self._fold(self._sa, row_a.get('v'), row_a.get('l'))
+                self._midframes_a += 1
+                self.passed = tick
+                continue
+            target = tick + self.shift
+            while b.rows and b.rows[0]['t'] < target and not self.stopped:
+                self._consume_unmatched_b(b.rows.popleft(), 'unmatched_gap')
+            if self.stopped:
+                break
+            if not b.done and b.recorded < target:
                 return
             a.rows.popleft()
             self._fold(self._sa, row_a.get('v'), row_a.get('l'))
-            while b.rows and b.rows[0]['t'] <= tick + self.shift:
+            self._frames_a += 1
+            partner = None
+            while b.rows and b.rows[0]['t'] == target:
                 row_b = b.rows.popleft()
                 self._fold(self._sb, _renamed(self._vars_b, row_b.get('v')), _renamed(self._lists_b, row_b.get('l')))
-                if 'm' not in row_b:
-                    self._last_b = row_b
-            partner = self._last_b
-            if 'm' not in row_a and partner is not None and partner['t'] == tick + self.shift:
+                if 'm' in row_b:
+                    self._midframes_b += 1
+                else:
+                    self._frames_b += 1
+                    partner = row_b
+            if partner is not None:
+                self._compared_frames += 1
+                if self._first_tick_a is None:
+                    self._first_tick_a = tick
+                self._last_tick_a = tick
                 self._compare_tick(row_a, partner, tick)
+            else:
+                self._handle_missing_partner_a(tick, target)
             self.passed = tick
+        if a.done and not a.rows:
+            while b.rows and not self.stopped:
+                self._consume_unmatched_b(b.rows.popleft(), 'unmatched_tail')
         if self.stopped:
+            if a.rows or b.rows or not (a.done and b.done):
+                self._stopped_early = True
             a.rows.clear()
             b.rows.clear()
 
     def _compare_tick(self, row_a: Row, row_b: Row, tick: int) -> None:
         touched_vars, touched_lists = self._touched
         self._touched = ({}, {})
-        before = len(self.found)
-        still_open = lambda: self.counts is not None or len(self.found) == before
-        self._compare('variable', tick, self._sa['vars'], self._sb['vars'], self._names(touched_vars, {}, tick))
+        tick_found: list[dict[str, Any]] = []
+        still_open = lambda: self.counts is not None or not tick_found
+        self._compare('variable', tick, self._sa['vars'], self._sb['vars'], self._names(touched_vars, {}, tick), tick_found)
         if 'list' not in self._skip and still_open():
-            self._compare('list', tick, self._sa['lists'], self._sb['lists'], self._names(touched_lists, {}, tick))
+            self._compare('list', tick, self._sa['lists'], self._sb['lists'], self._names(touched_lists, {}, tick), tick_found)
         for kind, key in (('render', 'r'), ('picture', 'p')):
             if kind not in self._skip and still_open():
-                self._compare_rows(kind, key, row_a, row_b, tick)
-        self._compare_sample(row_a, row_b, tick, before)
+                self._compare_rows(kind, key, row_a, row_b, tick, tick_found)
+        self._compare_sample(row_a, row_b, tick, tick_found)
+        if tick_found:
+            self._commit_found(tick_found)
         self._count_differing()
 
-    def _compare_rows(self, kind: str, key: str, row_a: Row, row_b: Row, tick: int) -> None:
+    def _compare_rows(
+        self, kind: str, key: str, row_a: Row, row_b: Row, tick: int, bucket: list[dict[str, Any]]
+    ) -> None:
         """Render rows are the visible sprites; picture rows add the stamps under them."""
         same = row_a.get(key) == row_b.get(key)
         if self.counts is not None:
             self._mark(kind, same)
-        if same or len(self.found) >= self.max:
+        if same or not self._can_collect_tick(tick):
             return
         rows_a, rows_b = self._lookup.rows(kind, tick) if self._lookup else (None, None)
         if rows_a is None or rows_b is None:
             # no detail rows held: the fingerprints stand in for the layer
-            self.found.append({'tick': tick, 'kind': kind, 'layer': None, 'a': row_a.get(key), 'b': row_b.get(key)})
+            bucket.append({'tick': tick, 'kind': kind, 'layer': None, 'a': row_a.get(key), 'b': row_b.get(key)})
             return
         index = _first_mismatch(rows_a, rows_b)
         at = len(rows_a) if index < 0 else index
@@ -452,7 +619,7 @@ class Comparison:
         if (index >= 0 or len(rows_a) != len(rows_b)) and self.options.target_groups:
             groups = self.options.target_groups
             record['projections'] = [self._projection(targets, rows_a, rows_b) for targets in groups]
-        self.found.append(record)
+        bucket.append(record)
 
     @staticmethod
     def _projection(targets: Sequence[str], rows_a: list[str], rows_b: list[str]) -> dict[str, Any]:
@@ -463,7 +630,9 @@ class Comparison:
         stray = left[first] if first >= 0 else (right[len(left)] if len(right) > len(left) else None)
         return {'targets': list(targets), 'stray': None if stray is None else _actor(stray)}
 
-    def _compare_sample(self, row_a: Row, row_b: Row, tick: int, before: int) -> None:
+    def _compare_sample(
+        self, row_a: Row, row_b: Row, tick: int, bucket: list[dict[str, Any]]
+    ) -> None:
         """A sampled tick's canvas hashes; a differing sample may be a pixel tie instead of a difference."""
         if 'snapshot' in self._skip or not ('s' in row_a or 's' in row_b):
             if self.counts is not None:
@@ -483,8 +652,8 @@ class Comparison:
         }
         if tie:
             self.ties.append({'kind': 'snapshot-tie', **sample})
-        elif not same and (self.counts is not None or len(self.found) == before) and len(self.found) < self.max:
-            self.found.append({'kind': 'snapshot', **sample})
+        elif not same and (self.counts is not None or not bucket) and self._can_collect_tick(tick):
+            bucket.append({'kind': 'snapshot', **sample})
 
     def _tie_verdict(self, row_a: Row, row_b: Row, tick: int) -> dict[str, Any] | None:
         tie = self.options.tie
@@ -515,20 +684,30 @@ class Comparison:
             tally['longest'], tally['longestEnd'] = tally['run'], tick
 
     def end(self, storage: Sequence[Mapping[str, Any] | None]) -> dict[str, Any]:
-        """The end-of-run checks (sound chains, tie caps, saved values) w/ the sampled differences."""
+        """The end-of-run checks (coverage, sound chains, tie caps, saved values) ordered before capping."""
+        self._a.done = True
+        self._b.done = True
+        self.step()
+        extra: list[dict[str, Any]] = []
+        if not self._stopped_early and self._compared_frames == 0:
+            extra.append({
+                'tick': None, 'kind': 'coverage', 'reason': 'empty_overlap',
+                'name': None, 'a': self._frames_a, 'b': self._frames_b,
+            })
         if self.sound_chains:
-            self._check_sound_chains(self._a.finals, _renamed(self._vars_b, self._b.finals) or {})
+            self._check_sound_chains(self._a.finals, _renamed(self._vars_b, self._b.finals) or {}, extra)
         tie, tally = self.options.tie, self._tally
         raw = tally['ties'] / tally['samples'] if tally['samples'] else 0
         share = _to_fixed4(raw)
         # ties past either cap fail: the pixel gate must not go dark for a window
-        if tie and tie.margin > 0 and len(self.found) < self.max and (raw > tie.share or tally['longest'] > tie.run):
-            self.found.append({
+        if tie and tie.margin > 0 and (raw > tie.share or tally['longest'] > tie.run):
+            extra.append({
                 'tick': tally['longestEnd'], 'kind': 'snapshot-tie-cap', 'name': 'canvas',
                 'a': share, 'b': tally['longest'],
             })
-        if 'storage' not in self._skip and len(self.found) < self.max:
-            self._check_storage(*storage)
+        if 'storage' not in self._skip:
+            self._check_storage(*storage, extra)
+        self._commit_found(extra)
         record = None
         if tie and tie.margin > 0:
             record = {
@@ -536,33 +715,41 @@ class Comparison:
                 'longestRun': tally['longest'], 'longestRunEnd': tally['longestEnd'],
             }
         counts = dict(sorted(self.counts.items(), key=lambda item: -item[1])) if self.counts is not None else None
-        return {'found': self.found, 'ties': self.ties, 'tieRecord': record, 'differingTicks': counts}
+        return {
+            'found': self.found, 'ties': self.ties, 'tieRecord': record,
+            'differingTicks': counts, 'coverage': self._coverage(),
+        }
 
-    def _check_sound_chains(self, left: Mapping[str, Any], right: Mapping[str, Any]) -> None:
+    def _check_sound_chains(
+        self, left: Mapping[str, Any], right: Mapping[str, Any], bucket: list[dict[str, Any]]
+    ) -> None:
         for name in self.sound_chains:
             if not self.kept(name) or same_value(left.get(name), right.get(name)):
                 continue
             if self.counts is not None:
                 self.counts[name] = 1
-            if len(self.found) < self.max:
-                self.found.append({
-                    'kind': 'variable', 'name': name, 'atEnd': True, 'tick': self._a.last,
-                    'bTick': self._b.last, 'a': left.get(name), 'b': right.get(name),
-                })
+            bucket.append({
+                'kind': 'variable', 'name': name, 'atEnd': True, 'tick': self._a.last,
+                'bTick': self._b.last, 'a': left.get(name), 'b': right.get(name),
+            })
 
-    def _check_storage(self, left: Mapping[str, Any] | None, right: Mapping[str, Any] | None) -> None:
+    def _check_storage(
+        self,
+        left: Mapping[str, Any] | None,
+        right: Mapping[str, Any] | None,
+        bucket: list[dict[str, Any]],
+    ) -> None:
         """Saved values are never renamed: a rename that moves a saved key shows as a difference."""
         end = self._a.last
         if (left is None) != (right is None):
-            self.found.append({'tick': end, 'kind': 'storage', 'name': None, 'a': left, 'b': right})
+            bucket.append({'tick': end, 'kind': 'storage', 'name': None, 'a': left, 'b': right})
             return
         if left is None or right is None:
             return
         for name in dict.fromkeys([*_js_keys(left), *_js_keys(right)]):
             same = (name in left) == (name in right) and _js_json(left.get(name)) == _js_json(right.get(name))
-            if self.kept(name) and not same and len(self.found) < self.max:
-                record = {'tick': end, 'kind': 'storage', 'name': name, 'a': left.get(name), 'b': right.get(name)}
-                self.found.append(record)
+            if self.kept(name) and not same:
+                bucket.append({'tick': end, 'kind': 'storage', 'name': name, 'a': left.get(name), 'b': right.get(name)})
 
 
 # drivers: live sessions on one runner, or two finished trace files
@@ -647,6 +834,9 @@ class _Run:
     storage_seed: str | None
     scale: float | None = None
     dump: str | None = None
+    trace_version: int | None = None
+    identity: dict[str, Any] | None = None
+    endpoint: int | None = None
 
 
 def _run_summary(run: _Run) -> dict[str, Any]:
@@ -658,6 +848,12 @@ def _run_summary(run: _Run) -> dict[str, Any]:
         'pen': finish['pen'], 'extensions': finish['extensions'], 'elapsedMs': finish['elapsedMs'],
         'storageSeed': run.storage_seed,
     }
+    if run.trace_version is not None:
+        summary['traceVersion'] = run.trace_version
+    if run.identity is not None:
+        summary['identity'] = run.identity
+    if run.endpoint is not None:
+        summary['endpoint'] = run.endpoint
     if finish.get('snapshot'):
         record = {key: value for key, value in finish['snapshot'].items() if key != 'dump'}
         summary['snapshot'] = {**record, 'scale': run.scale or 1, **({'dump': run.dump} if run.dump else {})}
@@ -673,11 +869,14 @@ def _report(
 ) -> dict[str, Any]:
     """Observe's summary (& differences w/ max above 1) from the runs' end lines & the finished comparison."""
     expected = [run.end['expect'] for run in runs] if options.check_expect else []
-    mismatches = [
-        {'tick': miss['tick'], 'kind': 'expect', 'name': miss['name'], 'run': 'ab'[i],
-         'a': miss['expected'], 'b': miss['actual'], 'at': miss['at']}
-        for i, result in enumerate(expected) for miss in result['mismatches']
-    ]
+    mismatches = sorted(
+        (
+            {'tick': miss['tick'], 'kind': 'expect', 'name': miss['name'], 'run': 'ab'[i],
+             'a': miss['expected'], 'b': miss['actual'], 'at': miss['at']}
+            for i, result in enumerate(expected) for miss in result['mismatches']
+        ),
+        key=_diff_sort_key,
+    )
     summary: dict[str, Any] = {
         **head, 'runs': [_run_summary(run) for run in runs], 'finalState': runs[0].end['finalState'],
         'externalRequests': max(run.end['externalRequests'] for run in runs),
@@ -692,9 +891,9 @@ def _report(
     summary['ignored'] = list(options.ignore)
     summary |= {key: value for key, value in extras.items() if value}
     ended = comparison.end([run.end['storage'] for run in runs])
-    found = ended['found']
-    found += mismatches[: max(0, options.max_differences - len(found))]
-    found.sort(key=lambda item: math.inf if item['tick'] is None else item['tick'])
+    summary['coverage'] = ended['coverage']
+    all_found = sorted([*ended['found'], *mismatches], key=_diff_sort_key)
+    found = all_found[: options.max_differences]
     if options.tie and options.tie.margin:
         tie = options.tie
         summary['snapshotTies'] = {
@@ -703,11 +902,11 @@ def _report(
             'ticks': [item['tick'] for item in ended['ties']],
         }
     summary['firstDifference'] = found[0] if found else None
-    summary['identical'] = not found
-    result['exitCode'] = 1 if found or mismatches else 0
+    summary['identical'] = not all_found
+    result['exitCode'] = 1 if all_found else 0
     if options.max_differences > 1:
-        listed = found + ended['ties'][: options.max_differences]
-        result['differences'] = sorted(listed, key=lambda item: math.inf if item['tick'] is None else item['tick'])
+        ties = sorted(ended['ties'], key=_diff_sort_key)[: options.max_differences]
+        result['differences'] = sorted(found + ties, key=_diff_sort_key)
         result['differingTicks'] = ended['differingTicks']
     return result
 
@@ -752,6 +951,17 @@ def _storage_seed(tape: Mapping[str, Any], run: RunOptions) -> tuple[str | None,
     return None, None
 
 
+def _check_exclusive_outputs(
+    outputs: Sequence[Path], inputs: Sequence[str | os.PathLike[str] | None]
+) -> None:
+    for target in outputs:
+        aliased = _aliases_input(target, inputs)
+        if aliased is not None:
+            raise FileExistsError(f'Output path {target} aliases input {aliased}')
+        if os.path.lexists(target):
+            raise FileExistsError(f'Output path already exists: {target}')
+
+
 def compare_runs(
     runner: TapeRunner,
     archive: str | os.PathLike[str],
@@ -766,7 +976,7 @@ def compare_runs(
     """Plays a tape on archive (& compare) live & compares the runs as both stream, like tools/observe.mjs.
 
     Returns {summary, exitCode, traces[, differences, differingTicks]}; w/ out, each run's trace streams to
-    <out>.a.trace.jsonl (& .b.) & the result json is written to out.
+    <out>.a.trace.jsonl (& .b.) & the result json is written exclusively to out.
     """
     comparing = compare is not None
     rename = load_rename(options.rename)
@@ -779,7 +989,20 @@ def compare_runs(
     ignored_targets = [*run.ignore_targets, *((rename or {}).get('drop') or {}).get('targets', ())]
     keep = bool(comparing and options.tie and options.tie.margin and 'snapshot' not in options.ignore_kinds)
     starts = _start_options(run, rename, ignored_targets, keep)
-    traces = [f'{Path(out).resolve()}.{name}.trace.jsonl' for name in 'ab'[: len(tapes)]] if out is not None else []
+    out_path = _output_path(out) if out is not None else None
+    trace_paths = [_output_path(f'{out_path}.{name}.trace.jsonl') for name in 'ab'[: len(tapes)]] if out_path else []
+    if out_path is not None:
+        dump_paths = (
+            [_output_path(f'{out_path}.{name}-{run.snapshot_dump}.png') for name in 'ab'[: len(tapes)]]
+            if run.snapshot_dump is not None
+            else []
+        )
+        rename_path = options.rename if isinstance(options.rename, (str, os.PathLike)) else None
+        _check_exclusive_outputs(
+            [out_path, *trace_paths, *dump_paths],
+            [*archives, tape_path, compare_path, rename_path],
+        )
+    traces = [str(path) for path in trace_paths]
     seeds = [_storage_seed(data, run) for data in tapes]
     with ExitStack() as stack:
         sessions = [
@@ -799,18 +1022,21 @@ def compare_runs(
         _drive(runner, sessions, comparison, options.shift, tape_a['ticks'])
         ends = [session.finish() for session in sessions]
     runs = [
-        _Run(str(path), session.sha256, end, data.get('expect') or {}, seed_from, run.scale)
+        _Run(
+            str(path), session.sha256, end, data.get('expect') or {}, seed_from, run.scale,
+            endpoint=end.get('endpoint') if type(end.get('endpoint')) is int else None,
+        )
         for path, session, end, data, (seed_from, _) in zip(archives, sessions, ends, tapes, seeds)
     ]
-    if run.snapshot_dump is not None:
-        _write_dumps(runs, Path(out).resolve(), run.snapshot_dump)
+    if run.snapshot_dump is not None and out_path is not None:
+        _write_dumps(runs, out_path, run.snapshot_dump)
     head = {'tape': tape_path, 'ticks': tape_a['ticks'], 'identity': runner.identity}
     other_tape = compare_path if compare_tape is not None and compare_path != tape_path else None
     result = _report(runs, comparison, options, head, _comparison_extras(options, ignored_targets, other_tape))
     result['traces'] = traces
-    if out is not None:
+    if out_path is not None:
         # js number semantics, so node reads the file as observe wrote its out (NaN -> null, -0 -> 0)
-        Path(out).write_text(json.dumps(_js_plain(result)) + '\n', encoding='utf-8')
+        _write_exclusive_text(out_path, json.dumps(_js_plain(result)) + '\n')
     return result
 
 
@@ -836,13 +1062,21 @@ def _drive(runner: TapeRunner, sessions: Sequence[Any], comparison: Comparison |
 
 
 def _write_dumps(runs: Sequence[_Run], out: Path, tick: int) -> None:
-    """Writes each run's dumped canvas beside out as <out>.a-T.png (& .b-)."""
-    for name, record in zip('ab', runs):
-        dump = (record.end['finish'].get('snapshot') or {}).get('dump')
-        if not dump:
-            raise CompareError(f'Tape ended before snapshot_dump tick {tick}')
-        record.dump = f'{out}.{name}-{tick}.png'
-        Path(record.dump).write_bytes(base64.b64decode(dump[dump.index(',') + 1 :]))
+    """Writes each run's dumped canvas exclusively beside out as <out>.a-T.png (& .b-)."""
+    written: list[Path] = []
+    try:
+        for name, record in zip('ab', runs):
+            dump = (record.end['finish'].get('snapshot') or {}).get('dump')
+            if not dump:
+                raise CompareError(f'Tape ended before snapshot_dump tick {tick}')
+            target = _output_path(f'{out}.{name}-{tick}.png')
+            _write_exclusive_bytes(target, base64.b64decode(dump[dump.index(',') + 1 :]))
+            written.append(target)
+            record.dump = str(target)
+    except BaseException:
+        for created in written:
+            created.unlink(missing_ok=True)
+        raise
 
 
 def compare_traces(
@@ -855,8 +1089,8 @@ def compare_traces(
 ) -> dict[str, Any]:
     """Compares two finished runner traces as observe compares live runs, reading both files as streams.
 
-    W/o a lookup, render & picture differences name no layer (the fingerprints stand in) & tie candidates find no
-    canvases. Run b must already have run under renamed_tape & the rename start option (compare_runs does both).
+    Supports v2 traces & labeled offline comparisons for v1 traces (exact replay refuses v1). W/o a lookup,
+    render & picture differences name no layer & tie candidates find no canvases.
     """
     left = trace_a if isinstance(trace_a, TraceFile) else TraceFile(trace_a)
     right = trace_b if isinstance(trace_b, TraceFile) else TraceFile(trace_b)
@@ -866,23 +1100,50 @@ def compare_traces(
     _check_options(options, True, header['options'].get('snapshot') or 0)
     sounds, scale = header['options'].get('sounds') or (), header.get('scale') or 1
     comparison = Comparison(left.initial, right.initial, options, sounds=sounds, tie_scale=scale, lookup=lookup)
+    left_stop, right_stop = left.realized_stop_tick, right.realized_stop_tick
     rows_b = right.rows()
     b_last, b_done = 0, False
     for chunk in batched(left.rows(), batch):
         comparison.push(0, chunk)
-        # run b's rows up to the last partner tick must all have arrived before this chunk compares
-        while not b_done and b_last < chunk[-1]['t'] + options.shift:
+        target_end = chunk[-1]['t'] + options.shift
+        while not b_done and b_last <= target_end:
             row = next(rows_b, None)
-            b_done, b_last = row is None, row['t'] if row else b_last
-            comparison.push(1, [row] if row else [], done=b_done)
+            if row is None:
+                b_done = True
+                comparison.push(1, [], tick=right_stop, done=True)
+            else:
+                b_last = row['t']
+                comparison.push(1, [row], tick=b_last)
         comparison.step()
-    comparison.push(0, [], done=True)
-    for chunk in batched(rows_b, batch):
-        comparison.push(1, chunk)
-    comparison.push(1, [], done=True)
-    comparison.step()
+        if comparison.stopped and not sounds:
+            break
+    if not comparison.stopped or sounds:
+        comparison.push(0, [], tick=left_stop, done=True)
+        comparison.step()
+        if not b_done:
+            for chunk in batched(rows_b, batch):
+                comparison.push(1, chunk)
+                comparison.step()
+                if comparison.stopped and not sounds:
+                    break
+        comparison.push(1, [], tick=right_stop, done=True)
+        comparison.step()
     runs = [_trace_run(trace) for trace in (left, right)]
-    head = {'tape': None, 'ticks': header['tape']['ticks'], 'identity': {'profile': header.get('profile')}}
+    versions = [left.version, right.version]
+    legacy = any(version == 1 for version in versions)
+    head: dict[str, Any] = {
+        'tape': None,
+        'ticks': header['tape']['ticks'],
+        'identity': left.identity if left.identity is not None else {'profile': header.get('profile')},
+        'traceVersions': versions,
+        'comparisonMode': 'legacy-v1-offline' if legacy else 'offline',
+    }
+    if legacy:
+        head['legacyTrace'] = True
+        head['warnings'] = [
+            'Offline comparison includes legacy v1 trace(s) without v2 runtime identity or realized stop metadata; '
+            'exact replay is unsupported'
+        ]
     extras = _comparison_extras(options, header['options'].get('ignoreTargets') or (), None)
     return _report(runs, comparison, options, head, extras)
 
@@ -893,4 +1154,7 @@ def _trace_run(trace: TraceFile) -> _Run:
     seed = seed or ('flag' if header.get('localStorage') is not None else None)
     archive = header['archive']
     expect = tape.get('expect') or {}
-    return _Run(archive['path'], archive['sha256'], trace.end or {}, expect, seed, header.get('scale'))
+    return _Run(
+        archive['path'], archive['sha256'], trace.end or {}, expect, seed, header.get('scale'),
+        trace_version=trace.version, identity=trace.identity, endpoint=trace.endpoint,
+    )

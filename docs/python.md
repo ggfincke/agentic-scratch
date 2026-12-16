@@ -713,6 +713,7 @@ JSONL commands and replies within 16 KiB. Larger payloads travel through a
 private, temporary directory and are checked by byte length and SHA-256.
 The maximum file payload is 256 MiB. A trace streams directly to disk.
 
+Replay profiles are trusted executable code. Only load a module you control.
 To supply a project-specific clock or probes, pass a TypeScript module exporting
 `default` or `replayProfile` conforming to `ReplayProfileV1`
 (`packages/runner/src/browser/tape-profile.ts`), validated by
@@ -736,6 +737,7 @@ from scratch_agent.runner import (
 with TapeRunner(
     toolkit='/abs/agentic-scratch',
     profile='/abs/replay-profile.ts',
+    resource_profile='standard',
     node=None,         # defaults to SCRATCH_AGENT_NODE or PATH node
     channel=None,      # e.g. 'chrome'
     headed=False,
@@ -806,8 +808,22 @@ caps. `same_value` implements JavaScript `Object.is`.
 
 Runner and comparison limitations
 
-- `runner.replay()` and `compare_traces()` require finished traces containing an
-  `end` line.
+- Record to a new path. Existing trace, report and snapshot destinations
+  are protected. A runner can replay its own completed recording directly.
+  Starting again uses a fresh context and requires the original archive bytes.
+  A failed replacement leaves the current run available.
+  For an imported trace, supply `runner.replay(trace, archive=path)` to select
+  the archive independently of any file path in the recording.
+- Version 2 traces bind the effective replay settings, extension pins, page
+  and browser identity. Replay stops at the actual end of the recording,
+  even if the tape scheduled later events. Version 1 remains readable for
+  inspection and offline comparison labeled `legacy-v1-offline`. Record again
+  for exact replay. Use offline comparison to compare different runtimes.
+- A comparison needs aligned frames. A shift trims only the edges it
+  accounts for. Empty overlap or missing frames cannot establish equality.
+  Check the coverage and the first difference before interpreting the result.
+- After a command timeout, open a fresh runner. The previous command may
+  already have changed the session.
 - `session.tape()` converts per-tick events back to schema v1 `Tape` on a
   best-effort basis (duplicate key-downs and unpaired key-ups drop); exact
   replay uses the per-tick events stored in the trace end line instead.

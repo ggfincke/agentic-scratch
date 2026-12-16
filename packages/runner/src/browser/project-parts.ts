@@ -1,7 +1,7 @@
 // packages/runner/src/browser/project-parts.ts
 // the project archive served in parts, each one devtools message under chromium's pipe cap
 
-// * chromium's devtools pipe drops the connection on a message past 100 MiB, and a fulfilled body travels base64 in one
+// * chromium's devtools pipe drops the connection on a message past 100 MiB, & a fulfilled body travels base64 in one
 // message, so the host serves the archive in parts of PROJECT_PART_BYTES (43 MiB of base64) & the page joins them
 export const PROJECT_PART_BYTES = 32 * 1024 * 1024
 

@@ -1,5 +1,5 @@
 // scripts/python/runner-page.ts
-// load a project's replay profile module & bundle the tape page entry for the tape host
+// load a project's replay profile module, bundle the tape page entry & name the runtime a trace binds
 
 import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
@@ -9,8 +9,10 @@ import esbuild from 'esbuild'
 
 import {
   SCRATCH_REPLAY_PROFILE,
+  tapePageProfile,
   validateReplayProfile,
   type ReplayProfileV1,
+  type TapeTraceIdentityV2,
 } from '@scratch-agent/runner'
 
 const ROOT = resolve(import.meta.dirname, '../..')
@@ -64,4 +66,45 @@ export async function loadReplayProfile(
     )
   }
   return validateReplayProfile(profile)
+}
+
+// json w/ object keys sorted at every depth, so equal configs digest equally whatever order a module wrote
+function canonicalJson(value: unknown): string
+{
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (typeof value === 'object' && value !== null)
+  {
+    const entries = Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+// the runtime identity a v2 trace records & an exact replay must match
+export function traceIdentity(
+  profile: ReplayProfileV1,
+  page: TapePageBundle,
+  browser: string
+): TapeTraceIdentityV2
+{
+  // * the page's view of the profile plus each extension's pin; vendored file paths differ per checkout
+  const effective = {
+    ...tapePageProfile(profile),
+    extensions: profile.extensions.map(({ id, url, route, sha256 }) => ({
+      id,
+      url,
+      route,
+      sha256,
+    })),
+  }
+  return {
+    config: createHash('sha256').update(canonicalJson(effective)).digest('hex'),
+    page: page.sha256,
+    browser,
+    extensions: Object.fromEntries(
+      profile.extensions.map(({ id, sha256 }) => [id, sha256])
+    ),
+  }
 }

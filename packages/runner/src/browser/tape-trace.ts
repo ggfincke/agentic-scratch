@@ -110,6 +110,8 @@ export interface TapeFinishV1
 {
   initial: TapeStateV1
   ticks: TapeRowV1[]
+  // the tape tick the run actually stepped to (0 before any step), which an early stop leaves short of the tape
+  endpoint: number
   clock: TapeClockV1
   refresh?: number
   jitter?: number | null
@@ -146,6 +148,11 @@ export interface TapePageApiV1
   start(arg: { tape: TapeEventsV1; options: TapeStartOptionsV1 }): TapeStateV1
   // events for a tick not yet applied, the next one by default
   inject(arg: { tick?: number; events: TapeEventV1[] }): { tick: number }
+  // a key press at a tick not yet applied & its release ticks later, both checked before either lands
+  hold(arg: { key: string; ticks: number; tick?: number }): {
+    from: number
+    to: number
+  }
   advance(arg: TapeAdvanceOptionsV1): Promise<TapeAdvanceV1>
   finish(): TapeFinishV1
   ran(): number
@@ -164,12 +171,24 @@ export type TapePageMethodV1 = Exclude<
   'ready' | 'clock' | 'settings' | 'refusals'
 >
 
+// what a trace's exact replay must match: the effective replay config & the page, browser & extension pins
+export interface TapeTraceIdentityV2
+{
+  // sha-256 of the key-sorted effective profile, extension pins included & local file paths left out
+  config: string
+  page: string
+  browser: string
+  // extension id -> pinned sha-256
+  extensions: Record<string, string>
+}
+
 // a streamed trace file: one header line, then rows, then one end line
-export interface TapeTraceHeaderV1
+export interface TapeTraceHeaderV2
 {
   kind: 'header'
-  version: 1
+  version: 2
   profile: string
+  identity: TapeTraceIdentityV2
   archive: { path: string | null; sha256: string }
   clock: TapeClockV1
   settings: TapeArchiveSettingsV1
@@ -192,14 +211,16 @@ export interface TapeExpectResultV1
   }>
 }
 
-export interface TapeTraceEndV1
+export interface TapeTraceEndV2
 {
   kind: 'end'
   rows: number
   lastTick: number
+  // the realized stop tick a replay drives to; tape.ticks stays the planned horizon
+  endpoint: number
   // the tape as run, live injections included, for exact replay
   tape: TapeEventsV1
-  finish: Omit<TapeFinishV1, 'ticks' | 'initial'>
+  finish: Omit<TapeFinishV1, 'ticks' | 'initial' | 'endpoint'>
   traceSha256: string
   finalState: Record<string, TapeTraceValueV1>
   storage: Record<string, unknown> | null

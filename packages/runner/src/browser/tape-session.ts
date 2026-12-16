@@ -18,7 +18,14 @@ import type {
 } from './tape-trace.js'
 import { stopHolds } from './tape-trace.js'
 import type { TapeEventsV1, TapeEventV1 } from './tape.js'
-import { fnv1a, listHash } from './tape.js'
+import {
+  fnv1a,
+  listHash,
+  countTapeEvents,
+  chargeTapeEvents,
+  normalizeTapeEvents,
+  validateEvents,
+} from './tape.js'
 import type {
   TapeSoundBank,
   TapeSoundPlayer,
@@ -72,6 +79,23 @@ interface PendingWait
   event: TapeSoundEventV1
   settledStep: number | null
 }
+
+// a drawable as the clipping & blending extension leaves it
+interface DrawableLook
+{
+  clipbox?: { x_min: number; y_min: number; x_max: number; y_max: number }
+  blendMode?: unknown
+}
+
+// a recorded tick's picture: the stamp log it saw (a shared, append-only array) cut at count, then visible sprites
+interface PictureAt
+{
+  stamps: string[]
+  count: number
+  visible: string[]
+}
+
+const PROBE_SOUND_FIELDS = ['@sound', '@soundOrder', '@soundChains']
 
 interface RunState
 {
@@ -141,7 +165,9 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
   }
   const look = (target: TapeTarget, marker = '') =>
   {
-    const clip = runtime.renderer._allDrawables[target.drawableID]?.clipbox
+    const drawable = runtime.renderer._allDrawables[target.drawableID] as
+      DrawableLook | undefined
+    const clip = drawable?.clipbox
     const fields: unknown[] = [
       nameOf(target) + marker,
       target.x,
@@ -154,6 +180,10 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     ]
     if (clip)
       fields.push('clip', clip.x_min, clip.y_min, clip.x_max, clip.y_max)
+    // the blending extension's mode, left out while default so a project w/o it keeps its fingerprints
+    const blend = drawable?.blendMode
+    if (blend !== undefined && blend !== null && blend !== 'default')
+      fields.push('blend', String(blend))
     return fields.join('|')
   }
   const visible = () =>
@@ -170,7 +200,10 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
 
   // a pen build stamps into the pen layer under every sprite: the picture is the stamp log since the last erase, then
   // the visible sprites back to front; compiled & interpreted stamps both reach these wrappers
+  // * an erase starts a new log array & a stamp only appends, so a tick keeps its prefix by reference & count
   let stamps: string[] = []
+  // fnv-1a of stamps.join('\n') so far, which a picture's hash continues instead of rehashing the log
+  let stampHash = fnv1a('')
   const pen = runtime.ext_pen
   if (pen)
   {
@@ -178,22 +211,34 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     const eraseAll = pen.clear.bind(pen)
     pen._stamp = (target) =>
     {
-      if (!ignoredTargets.has(nameOf(target))) stamps.push(look(target))
+      if (!ignoredTargets.has(nameOf(target)))
+      {
+        const stamp = look(target)
+        stampHash = fnv1a((stamps.length ? '\n' : '') + stamp, stampHash)
+        stamps.push(stamp)
+      }
       stampOnce(target)
     }
     pen.clear = () =>
     {
       stamps = []
+      stampHash = fnv1a('')
       eraseAll()
     }
   }
-  const pictureRows = () => [
-    ...stamps,
-    ...visible().map((target) => look(target)),
-  ]
+  // the picture fingerprint, equal to fnv1a([...stamps, ...visible].join('\n'))
+  const pictureHash = (visibleRows: string[]) =>
+  {
+    let hash = stampHash
+    visibleRows.forEach((row, index) =>
+    {
+      hash = fnv1a((stamps.length || index ? '\n' : '') + row, hash)
+    })
+    return hash.toString(16)
+  }
   // each recorded tick's render & picture rows until released, so a page holds about one window of them
   const rowsByTick = new Map<number, string[]>()
-  const picturesByTick = new Map<number, string[]>()
+  const picturesByTick = new Map<number, PictureAt>()
 
   const spriteNamed = (name: string) =>
     runtime.targets.find(
@@ -516,9 +561,9 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     const rows = renderRows()
     rowsByTick.set(t, rows)
     row.r = fnv1a(rows.join('\n')).toString(16)
-    const picture = pictureRows()
-    picturesByTick.set(t, picture)
-    row.p = fnv1a(picture.join('\n')).toString(16)
+    const shown = visible().map((target) => look(target))
+    picturesByTick.set(t, { stamps, count: stamps.length, visible: shown })
+    row.p = pictureHash(shown)
     sampleCanvas(s, row, t)
     s.rows.push(row)
     s.recorded = t
@@ -535,34 +580,98 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     stopCheck(s)
   }
 
+  // * probe fields share row.v w/ stage scalars, so a probe named like a scalar or another probe is refused
+  function claimProbeNames(
+    traced: Array<{ name: string }>,
+    sounds: string[],
+    sprites: TapeTarget[]
+  ): void
+  {
+    const taken = new Set(scalars.map((variable) => variable.name))
+    const claim = (name: string) =>
+    {
+      if (taken.has(name))
+      {
+        throw new Error(
+          `Probe field ${name} collides with a stage variable or another probe; rename one`
+        )
+      }
+      taken.add(name)
+    }
+    for (const { name } of traced) claim(name)
+    for (const name of sounds)
+      for (const suffix of PROBE_SOUND_FIELDS) claim(name + suffix)
+    for (const target of sprites) claim('clones:' + nameOf(target))
+  }
+
+  // the run's probes under its renames, checked before the vm or the sound banks change
+  function startProbes(options: TapeStartOptionsV1)
+  {
+    targetNames = options.rename?.targets ?? {}
+    variableNames = options.rename?.variables ?? {}
+    ignoredTargets = new Set(options.ignoreTargets ?? [])
+    try
+    {
+      const traced = spriteLocals(options.locals ?? [])
+      const sounds = options.sounds ?? []
+      for (const name of sounds)
+      {
+        if (!spriteNamed(name)?.sprite.soundBank)
+          throw new Error(`No sound bank on sprite ${name}`)
+      }
+      // every sprite's clone count, hidden clones included, as 'clones:Sprite'
+      const sprites = runtime.targets.filter(
+        (target) =>
+          target.isOriginal &&
+          !target.isStage &&
+          !ignoredTargets.has(nameOf(target))
+      )
+      claimProbeNames(traced, sounds, sprites)
+      return { traced, sounds, sprites }
+    }
+    catch (error)
+    {
+      targetNames = {}
+      variableNames = {}
+      ignoredTargets = new Set()
+      throw error
+    }
+  }
+
+  // * a page runs one tape: project state a run leaves behind would not replay, so a restart opens a fresh page
+  let started = false
+  let eventCount = 0
+  const eventOptions = {
+    keys: {},
+    maxEvents: profile.maxEvents,
+    maxTicks: profile.maxTicks,
+    padButtons: profile.pad.buttons,
+    padAxes: profile.pad.axes,
+  }
   function start(arg: {
     tape: TapeEventsV1
     options: TapeStartOptionsV1
   }): TapeStateV1
   {
-    const { tape, options } = arg
-    if (
-      !Number.isInteger(tape.ticks) ||
-      tape.ticks < 1 ||
-      tape.ticks > profile.maxTicks
-    )
+    const { options } = arg
+    if (started)
     {
-      throw new Error(`Tape ticks must be 1..${profile.maxTicks}`)
+      throw new Error(
+        'This tape page already ran a tape; open a fresh session for another'
+      )
     }
+    const tape = normalizeTapeEvents(arg.tape, eventOptions)
+    const refresh = options.refresh ?? profile.tickRate
+    if (!(refresh > 0 && refresh <= 1000))
+    {
+      throw new Error('refresh must be a frame rate above 0 and up to 1000')
+    }
+    const { traced, sounds, sprites } = startProbes(options)
+    eventCount = countTapeEvents(tape)
+    started = true
     rowsByTick.clear()
     picturesByTick.clear()
-    targetNames = options.rename?.targets ?? {}
-    variableNames = options.rename?.variables ?? {}
-    ignoredTargets = new Set(options.ignoreTargets ?? [])
-    const traced = spriteLocals(options.locals ?? [])
-    watchSounds(options.sounds ?? [])
-    // every sprite's clone count, hidden clones included, as 'clones:Sprite'
-    const sprites = runtime.targets.filter(
-      (target) =>
-        target.isOriginal &&
-        !target.isStage &&
-        !ignoredTargets.has(nameOf(target))
-    )
+    watchSounds(sounds)
     const events = new Map<number, TapeEventV1[]>(
       Object.entries(tape.events).map(([tick, list]) => [
         Number(tick),
@@ -581,11 +690,6 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
       ]),
     ]
     const midframe = Boolean(options.midframe) && clock === 'tick'
-    const refresh = options.refresh ?? profile.tickRate
-    if (!(refresh > 0 && refresh <= 1000))
-    {
-      throw new Error('refresh must be a frame rate above 0 and up to 1000')
-    }
     const jitterSeed = options.jitter ?? null
     let state: RunState | null = null
     stepper.start(
@@ -636,6 +740,13 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     return initial
   }
 
+  function schedule(s: RunState, tick: number, events: TapeEventV1[]): void
+  {
+    const list = s.events.get(tick) ?? []
+    for (const event of events) list.push(event)
+    s.events.set(tick, list)
+  }
+
   // adds events to a tick not yet applied (by default the next), so a live drive stays a replayable tape
   function inject(arg: { tick?: number; events: TapeEventV1[] }): {
     tick: number
@@ -650,10 +761,40 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
         `Events can land on ticks ${next}..${s.tape.ticks}, not ${tick}`
       )
     }
-    const list = s.events.get(tick) ?? []
-    list.push(...arg.events)
-    s.events.set(tick, list)
+    const count = chargeTapeEvents(
+      eventCount,
+      arg.events.length,
+      profile.maxEvents
+    )
+    schedule(s, tick, validateEvents(arg.events, eventOptions))
+    eventCount = count
     return { tick }
+  }
+
+  // presses key at a tick not yet applied & releases it ticks later; a refused hold schedules neither event
+  function hold(arg: { key: string; ticks: number; tick?: number }): {
+    from: number
+    to: number
+  }
+  {
+    const s = current()
+    if (typeof arg.key !== 'string' || !arg.key)
+      throw new Error('A hold takes a nonempty key')
+    if (!Number.isInteger(arg.ticks) || arg.ticks < 1)
+      throw new Error('A hold lasts a positive whole number of ticks')
+    const next = stepper.applied() + 1
+    const from = arg.tick ?? next
+    const to = from + arg.ticks
+    if (!Number.isInteger(from) || from < next || to > s.tape.ticks)
+    {
+      throw new Error(
+        `A ${arg.ticks}-tick hold can press on ticks ${next}..${s.tape.ticks - arg.ticks}, not ${from}`
+      )
+    }
+    eventCount = chargeTapeEvents(eventCount, 2, profile.maxEvents)
+    schedule(s, from, [{ key: arg.key, down: true }])
+    schedule(s, to, [{ key: arg.key, down: false }])
+    return { from, to }
   }
 
   async function advance(arg: TapeAdvanceOptionsV1): Promise<TapeAdvanceV1>
@@ -714,6 +855,7 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
       ...(soundProbes.size ? { soundEvents } : {}),
       initial: s.initial,
       ticks: s.rows.splice(0),
+      endpoint: stepper.ran(),
       clock,
       ...timing,
       pen: Boolean(pen),
@@ -791,6 +933,7 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     refusals,
     start,
     inject,
+    hold,
     advance,
     finish,
     ran: () => stepper.ran(),
@@ -798,7 +941,13 @@ export function createTapeSession(input: TapeSessionInput): TapePageApiV1
     canvas,
     release,
     renderRows: (tick) => rowsByTick.get(tick) ?? null,
-    pictureRows: (tick) => picturesByTick.get(tick) ?? null,
+    pictureRows: (tick) =>
+    {
+      const picture = picturesByTick.get(tick)
+      return picture
+        ? [...picture.stamps.slice(0, picture.count), ...picture.visible]
+        : null
+    },
     read,
     storage,
     padState: () => stepper.padState(),

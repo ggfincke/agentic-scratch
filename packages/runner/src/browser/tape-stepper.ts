@@ -3,6 +3,7 @@
 
 import type { TapeArchiveSettingsV1, TapeClockV1 } from './tape-trace.js'
 import type { TapePageProfileV1 } from './tape-profile.js'
+import { MAX_TAPE_STAGE_SIDE } from './tape-profile.js'
 import type { TapeEventV1 } from './tape.js'
 import { seededRandom } from './tape.js'
 
@@ -204,6 +205,12 @@ export function tapeSecurityManager(profile: TapePageProfileV1)
   }
 }
 
+// an archive the page refuses before running it (bad settings or block ancestry); the page reports its message
+export class TapeArchiveError extends Error
+{
+  readonly code = 'archive_invalid'
+}
+
 // the settings json before the marker on the one stage comment line ending in it; several are refused, & none is
 // refused unless the profile names default settings (an ordinary project TurboWarp never configured)
 export function tapeArchiveSettings(
@@ -218,25 +225,42 @@ export function tapeArchiveSettings(
   if (lines.length === 0 && defaults) return { ...defaults }
   if (lines.length !== 1)
   {
-    throw new Error(
+    throw new TapeArchiveError(
       `Archive stage holds ${lines.length} TurboWarp settings lines; a built archive holds exactly one`
     )
   }
-  const parsed = JSON.parse(
-    lines[0]!.slice(0, -marker.length)
-  ) as TapeArchiveSettingsV1
+  const parsed: unknown = JSON.parse(lines[0]!.slice(0, -marker.length))
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+  {
+    throw new TapeArchiveError('Archive settings line is not a json object')
+  }
   // a hand-written TurboWarp line may leave out fields its defaults cover
-  const settings = defaults ? { ...defaults, ...parsed } : parsed
+  const settings = (
+    defaults ? { ...defaults, ...parsed } : parsed
+  ) as TapeArchiveSettingsV1
+  const side = (value: unknown) =>
+    Number.isInteger(value) &&
+    (value as number) > 0 &&
+    (value as number) <= MAX_TAPE_STAGE_SIDE
+  // * 0 is the display-rate clock; a negative rate would step the fixed clock backwards
   if (
-    !Number.isInteger(settings.width) ||
-    !Number.isInteger(settings.height) ||
-    !Number.isFinite(settings.framerate)
+    !side(settings.width) ||
+    !side(settings.height) ||
+    typeof settings.framerate !== 'number' ||
+    !Number.isFinite(settings.framerate) ||
+    settings.framerate < 0
   )
   {
-    throw new Error('Archive settings need width, height and framerate')
+    throw new TapeArchiveError(
+      `Archive settings need width & height of 1 to ${MAX_TAPE_STAGE_SIDE} and a framerate of 0 or more`
+    )
   }
   return settings
 }
+
+// framerate 0 runs the display-rate clock the profile's displayClock keeps; any other rate is a fixed clock
+export const tapeClockOf = (settings: TapeArchiveSettingsV1): TapeClockV1 =>
+  settings.framerate === 0 ? 'tick' : 'real'
 
 // loads archive bytes into a scaffolding vm on app at the archive's own size, compiler on & turbo off
 export async function loadTapeArchive(
@@ -275,11 +299,12 @@ export async function loadTapeArchive(
   return { vm, settings }
 }
 
-// * a run is reproducible only when no script reads randomness, the wall clock, the mouse or a timed wait; only the
-//   display-rate clock's own procedures may read the project timer, which the stepper drives
+// * a run is reproducible only when no script reads randomness, the wall clock or calendar, the mouse or a timed
+//   wait; only the active display-rate clock's own procedures may read the project timer, which the stepper drives
 export const NONDETERMINISTIC_OPCODES: ReadonlySet<string> = new Set([
   'operator_random',
   'sensing_current',
+  'sensing_dayssince2000',
   'sensing_mousex',
   'sensing_mousey',
   'sensing_mousedown',
@@ -303,22 +328,59 @@ interface ProjectBlock
   mutation?: { proccode?: string }
 }
 
+type ProjectBlocks = Record<string, ProjectBlock | unknown[]>
+
+// the script top above block, walking each parent once; a missing, non-block or repeated parent refuses the archive
+function scriptTop(
+  target: { name: string; blocks: ProjectBlocks },
+  block: ProjectBlock
+): ProjectBlock
+{
+  const seen = new Set<string>()
+  let top = block
+  while (top.parent)
+  {
+    const id = top.parent
+    const parent = Object.hasOwn(target.blocks, id)
+      ? target.blocks[id]
+      : undefined
+    if (
+      seen.has(id) ||
+      !parent ||
+      typeof parent !== 'object' ||
+      Array.isArray(parent)
+    )
+    {
+      throw new TapeArchiveError(
+        `Archive block ancestry in ${target.name} has a ${seen.has(id) ? 'cycle' : 'missing parent'} at ${id}`
+      )
+    }
+    seen.add(id)
+    top = parent
+  }
+  return top
+}
+
 // the refusal a nondeterministic block earns, or null for a display-rate clock procedure's timer read
 function nondeterministicUse(
-  target: { name: string; blocks: Record<string, ProjectBlock> },
+  target: { name: string; blocks: ProjectBlocks },
   block: ProjectBlock,
   timerProcedures: ReadonlySet<string>
 ): string | null
 {
-  let top = block
-  while (top.parent) top = target.blocks[top.parent] ?? top
+  const top = scriptTop(target, block)
   const prototype =
     top.opcode === 'procedures_definition'
-      ? (top.inputs.custom_block?.[1] as string | undefined)
+      ? top.inputs?.custom_block?.[1]
       : undefined
-  const procedure = prototype
-    ? (target.blocks[prototype]?.mutation?.proccode ?? null)
-    : null
+  const definition =
+    typeof prototype === 'string' && Object.hasOwn(target.blocks, prototype)
+      ? target.blocks[prototype]
+      : undefined
+  const procedure =
+    definition && !Array.isArray(definition)
+      ? (definition.mutation?.proccode ?? null)
+      : null
   if (
     block.opcode === 'sensing_timer' &&
     procedure !== null &&
@@ -330,17 +392,21 @@ function nondeterministicUse(
   return `${block.opcode} in ${target.name}${procedure ? ` (${procedure})` : ''}`
 }
 
-// the list fields written by any block & every nondeterministic read, in one walk of the project's blocks
+// the list fields written by any block & every nondeterministic read, in one walk of the project's blocks; the timer
+// exemption holds only under the display-rate clock, the one clock whose project timer the stepper drives
 export function scanTapeArchive(
   vm: TapeVm,
-  profile: TapePageProfileV1
+  profile: TapePageProfileV1,
+  clock: TapeClockV1
 ): { listFields: Set<string>; refusals: string[] }
 {
   const listFields = new Set<string>()
   const refusals = new Set<string>()
-  const timerProcedures = new Set(profile.displayClock?.timerProcedures ?? [])
+  const timerProcedures = new Set(
+    clock === 'tick' ? (profile.displayClock?.timerProcedures ?? []) : []
+  )
   const project = JSON.parse(vm.toJSON()) as {
-    targets: Array<{ name: string; blocks: Record<string, ProjectBlock> }>
+    targets: Array<{ name: string; blocks: ProjectBlocks }>
   }
   for (const target of project.targets)
   {
@@ -411,6 +477,8 @@ export interface TapeStepper
     options: { refresh: number; jitter: number | null; randomSeed: number }
   ): void
   step(): number | null
+  // every later step throws, so a page run loop stops at its next step; a synchronous step is not interrupted
+  cancel(reason: string): void
   ran(): number
   applied(): number
   frames(): number
@@ -446,14 +514,23 @@ export function createTapeStepper(
 
   // * a display-rate archive's clock reads the project timer; the stub advances it a frame of the refresh rate
   //   (optionally jittered) per reading step, so a stalled step adds no time
-  const clock: TapeClockV1 = settings.framerate === 0 ? 'tick' : 'real'
+  const clock = tapeClockOf(settings)
   const ticksPerStep = clock === 'real' ? tickRate / settings.framerate : null
-  if (ticksPerStep !== null && !Number.isInteger(ticksPerStep))
+  // * every fixed-clock step moves the tape forward by 1 to tickRate whole ticks (a framerate of at least 1)
+  if (
+    ticksPerStep !== null &&
+    !(
+      Number.isSafeInteger(ticksPerStep) &&
+      ticksPerStep >= 1 &&
+      ticksPerStep <= tickRate
+    )
+  )
   {
-    throw new Error(
+    throw new TapeArchiveError(
       `Archive framerate ${settings.framerate} does not divide the ${tickRate} hz tick`
     )
   }
+  let cancelled: string | null = null
   let steps = 0
   let frames = 0
   let readAt = 0
@@ -601,6 +678,7 @@ export function createTapeStepper(
   {
     const s = session
     if (!s) throw new Error('The stepper has not started')
+    if (cancelled !== null) throw new Error(`Tape run cancelled: ${cancelled}`)
     if (clock === 'tick')
     {
       apply(s, s.ran + 1)
@@ -642,6 +720,10 @@ export function createTapeStepper(
     named,
     start,
     step,
+    cancel: (reason) =>
+    {
+      cancelled ??= reason
+    },
     ran: () => session?.ran ?? 0,
     applied: () => session?.applied ?? 0,
     frames: () => frames,
