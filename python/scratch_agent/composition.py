@@ -51,14 +51,16 @@ def called_procedures(tree: Tree) -> set[str]:
 
 
 def references(tree: Tree) -> tuple[set[str], set[str]]:
-    """The procedure ids a tree calls & the entity ids (variables, lists, messages) it names."""
-    calls, entities = set(), set()
+    """The procedure ids a tree calls & the declaration ids (variables, lists, messages) it names."""
+    calls, declarations = set(), set()
     for node in iter_nodes(tree, into_entities=False):
-        if node.get('nodeKind') == 'procedureCall':
+        if node.get('nodeKind') == 'procedureCall' and isinstance(node.get('procedureId'), str):
             calls.add(node['procedureId'])
         elif node.get('valueKind') == 'entity':
-            entities.add(node['value']['id'])
-    return calls, entities
+            entity = node.get('value')
+            if isinstance(entity, dict) and entity.get('entityKind') == 'declaration' and isinstance(entity.get('id'), str):
+                declarations.add(entity['id'])
+    return calls, declarations
 
 
 def field_declarations(tree: Tree, opcodes: Iterable[str], field: str) -> set[str]:
@@ -200,12 +202,12 @@ class Unresolved:
 
 
 def unresolved(units: Iterable[Unit], defined: set[str], declared: set[str]) -> list[Unresolved]:
-    """Every call a target's units make that it does not define & every entity they name that it does not declare."""
+    """Every call a target's units make that it does not define & every declaration they name that it does not declare."""
     problems = []
     for unit in units:
-        calls, entities = references(unit.tree)
+        calls, declarations = references(unit.tree)
         problems += [Unresolved(unit, 'call', id) for id in sorted(calls - defined)]
-        problems += [Unresolved(unit, 'name', id) for id in sorted(entities - declared)]
+        problems += [Unresolved(unit, 'name', id) for id in sorted(declarations - declared)]
     return problems
 
 

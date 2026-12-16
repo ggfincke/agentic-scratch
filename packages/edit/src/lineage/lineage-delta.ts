@@ -334,12 +334,14 @@ function blockSurface(
   if (block === null || typeof block !== 'object' || Array.isArray(block))
     return fail(`procedure ${kind} block is absent`)
   const record = block as Record<string, unknown>
+  // the vm reads an omitted inputs map on a zero-argument call as empty, so it
+  // hashes as the explicit empty map it means
   return kind === 'prototype'
     ? { opcode: record.opcode, mutation: record.mutation }
     : {
         opcode: record.opcode,
         mutation: record.mutation,
-        inputs: record.inputs,
+        inputs: record.inputs === undefined ? {} : record.inputs,
       }
 }
 

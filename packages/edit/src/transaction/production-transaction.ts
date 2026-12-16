@@ -2292,17 +2292,19 @@ function procedureCorrespondences(
       const opcode = afterEntry?.opcode ?? beforeEntry?.opcode
       const prototype = opcode === 'procedures_prototype'
       if (!prototype && opcode !== 'procedures_call') continue
+      // an omitted inputs map on a zero-argument call means the empty map, so
+      // it hashes as one instead of failing canonical json
       const beforeSurface = prototype
         ? beforeEntry?.mutation
         : beforeEntry && {
             mutation: beforeEntry.mutation,
-            inputs: beforeEntry.inputs,
+            inputs: beforeEntry.inputs === undefined ? {} : beforeEntry.inputs,
           }
       const afterSurface = prototype
         ? afterEntry?.mutation
         : afterEntry && {
             mutation: afterEntry.mutation,
-            inputs: afterEntry.inputs,
+            inputs: afterEntry.inputs === undefined ? {} : afterEntry.inputs,
           }
       const changed =
         editCanonicalSha256V1(beforeSurface ?? null) !==

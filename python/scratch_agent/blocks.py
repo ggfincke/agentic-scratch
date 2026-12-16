@@ -2,10 +2,10 @@
 # construct typed workspace v2 nodes w/ operator sugar, under one boolean policy per builder
 
 import copy
-import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from scratch_agent._ids import is_logical_id
 from scratch_agent.catalog import load_catalog
 from scratch_agent.js_compat import flatten_truthy, js_entries, js_string, js_truthy
 
@@ -301,15 +301,17 @@ def _declaration(id):
 
 
 # comment becomes the editor note on the script's hat, which the project writes to the workspace-editor sidecar
-def script(id, hat, body, *, comment=None):
-    root = {'rootKind': 'eventScript', 'hat': hat, 'body': {'blocks': flatten_truthy(body)}}
+def script(id, hat, body=None, *, comment=None):
+    blocks = flatten_truthy(body)
+    root = {'rootKind': 'eventScript', 'hat': hat}
+    if blocks:
+        root['body'] = {'blocks': blocks}
     entry = {'id': id, 'file': {'schemaVersion': 2, 'kind': 'script', 'root': root}}
     if comment is not None:
         entry['editorComment'] = comment
     return entry
 
 
-_ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]*')
 # localAlias follows the key that names the node, in the workspace types' order
 _ALIAS_AFTER = {'ordinary': 'opcode', 'procedureCall': 'procedureId', 'parameterReporter': 'parameterId'}
 _NOTE_LAYOUT_KEYS = frozenset({'x', 'y', 'width', 'height', 'minimized'})
@@ -333,7 +335,7 @@ def alias_block(node, name):
     kind = node.get('nodeKind') if isinstance(node, dict) else None
     if kind not in _ALIAS_AFTER:
         raise TypeError(f'only a block node takes an alias, not {type(node).__name__}')
-    if not isinstance(name, str) or len(name) > 128 or not _ALIAS.fullmatch(name):
+    if not is_logical_id(name):
         raise ValueError(f'alias {name!r} must be a logical ID: letters, digits, . _ : or -, at most 128')
     held = node.get('localAlias')
     if held is not None and held != name:
@@ -380,6 +382,30 @@ def _check_numbers(opcode, a, b):
                 float(operand)
             except ValueError:
                 raise TypeError(f'{opcode} takes numbers, not the text {operand!r}; join() joins text') from None
+
+
+def _substack_blocks(value):
+    if isinstance(value, dict) and value.get('valueKind') == 'statementSequence':
+        inner = value.get('value')
+        if isinstance(inner, dict) and isinstance(inner.get('blocks'), list):
+            return inner['blocks']
+    return None
+
+
+def _and_operands(condition):
+    node = condition.get('value') if isinstance(condition, dict) and condition.get('valueKind') == 'block' else None
+    if not isinstance(node, dict) or node.get('opcode') != 'operator_and':
+        return None
+    raw_inputs = node.get('inputs')
+    if 'localAlias' in node or not isinstance(raw_inputs, list) or len(raw_inputs) != 2:
+        return None
+    operands = {entry['name']: entry.get('value')
+                for entry in raw_inputs if isinstance(entry, dict) and isinstance(entry.get('name'), str)}
+    left, right = operands.get('OPERAND1'), operands.get('OPERAND2')
+    if (isinstance(left, dict) and left.get('valueKind') != 'empty'
+            and isinstance(right, dict) and right.get('valueKind') != 'empty'):
+        return left, right
+    return None
 
 
 class Builder:
@@ -579,25 +605,37 @@ class Builder:
     # vanilla scratch-vm evaluates both sides of an and before an if tests it, so an if w/o an else on a & b runs as
     # an if on a holding an if on b: the same branch for fewer blocks whenever a fails (turbowarp short-circuits)
     def _nest_and(self, condition, blocks):
-        node = condition.get('value') if condition.get('valueKind') == 'block' else None
-        if isinstance(node, dict) and node.get('opcode') == 'operator_and':
-            operands = {entry['name']: entry['value'] for entry in node['inputs']}
-            return self._nest_and(operands['OPERAND1'], [self._nest_and(operands['OPERAND2'], blocks)])
+        operands = _and_operands(condition)
+        if operands is not None:
+            left, right = operands
+            return self._nest_and(left, [self._nest_and(right, blocks)])
         return self.block('control_if', {'CONDITION': condition, 'SUBSTACK': sequence(blocks)})
 
     def nest_and_ifs(self, statements):
         nested = []
         for statement in statements:
             # a procedure call has no inputs; every other statement's substacks nest too
-            if not isinstance(statement, dict) or 'inputs' not in statement:
+            raw_inputs = statement.get('inputs') if isinstance(statement, dict) else None
+            if not isinstance(raw_inputs, list):
                 nested.append(statement)
                 continue
-            inputs = [{**entry, 'value': sequence(self.nest_and_ifs(entry['value']['value']['blocks']))}
-                      if entry['value'].get('valueKind') == 'statementSequence' else entry
-                      for entry in statement['inputs']]
+            inputs = []
+            for entry in raw_inputs:
+                sub_blocks = _substack_blocks(entry.get('value')) if isinstance(entry, dict) else None
+                if sub_blocks is not None:
+                    inputs.append({**entry, 'value': sequence(self.nest_and_ifs(sub_blocks))})
+                else:
+                    inputs.append(entry)
             if statement.get('opcode') == 'control_if':
-                named = {entry['name']: entry['value'] for entry in inputs}
-                built = self._nest_and(named['CONDITION'], named['SUBSTACK']['value']['blocks'])
+                named = {entry['name']: entry.get('value')
+                         for entry in inputs if isinstance(entry, dict) and isinstance(entry.get('name'), str)}
+                condition = named.get('CONDITION')
+                sub_blocks = _substack_blocks(named.get('SUBSTACK'))
+                if (len(inputs) == 2 and set(named) == {'CONDITION', 'SUBSTACK'}
+                        and _and_operands(condition) is not None and sub_blocks is not None):
+                    built = self._nest_and(condition, sub_blocks)
+                else:
+                    built = self.adopt(_Ordinary({**statement, 'inputs': inputs}))
             else:
                 built = self.adopt(_Ordinary({**statement, 'inputs': inputs}))
             nested.append(_carry(statement, built))
@@ -608,14 +646,14 @@ class Builder:
         return self.block('event_broadcastandwait' if wait else 'event_broadcast',
                           {'BROADCAST_INPUT': _declaration(id)})
 
-    def flag(self, id, body, *, comment=None):
+    def flag(self, id, body=None, *, comment=None):
         return script(id, self.block('event_whenflagclicked'), body, comment=comment)
 
-    def receive(self, id, message, body, *, comment=None):
+    def receive(self, id, message, body=None, *, comment=None):
         hat = self.block('event_whenbroadcastreceived', {}, {'BROADCAST_OPTION': _declaration(message)})
         return script(id, hat, body, comment=comment)
 
-    def when_key_pressed(self, id, key, body, *, comment=None):
+    def when_key_pressed(self, id, key, body=None, *, comment=None):
         return script(id, self.block('event_whenkeypressed', {}, {'KEY_OPTION': key}), body, comment=comment)
 
     # motion
@@ -768,7 +806,7 @@ set_value = set_
 def when_green_flag(id=None, body=None, *, comment=None):
     if body is None and not isinstance(id, str):
         body, id = id, None
-    return flag(id, [] if body is None else body, comment=comment)
+    return flag(id, body, comment=comment)
 
 
 

@@ -12,9 +12,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._ids import is_logical_id
+
 # * shape rules mirror packages/ir/src/authoring/workspace-validation.ts; budgets & entity resolution stay in TS
 _CATALOG_PATH = Path(__file__).with_name('_catalog.json')
-_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]*')
 _SHA256 = re.compile(r'[a-f0-9]{64}')
 _COLOR = re.compile(r'#[0-9a-fA-F]{6}')
 _STAGE_PROPERTIES = frozenset({'volume', 'tempo', 'videoTransparency', 'videoState'})
@@ -113,17 +114,37 @@ class ProcedureRef:
 
     target_id: str
     parameters: Mapping[str, str]
+    # false when the loaded procedure or signature was malformed, so callers keep checking without cascading noise
+    valid: bool = True
 
 
-def procedure_ref(target_id: str, procedure: dict) -> ProcedureRef:
-    """Read the parameter types out of an already-loaded procedure file; malformed parts are skipped."""
-    parts = procedure.get('signature', {}).get('parts', []) if isinstance(procedure, dict) else []
-    parameters = {
-        part['localKey']: part['parameterType']
-        for part in parts if isinstance(part, dict) and part.get('kind') == 'parameter'
-        and isinstance(part.get('localKey'), str) and isinstance(part.get('parameterType'), str)
-    }
-    return ProcedureRef(target_id, parameters)
+def procedure_ref(target_id: str | None, procedure: object) -> ProcedureRef:
+    """Read the parameter types out of an already-loaded procedure file; malformed shapes yield an invalid ref."""
+    owner = target_id if isinstance(target_id, str) else ''
+    if not isinstance(procedure, dict):
+        return ProcedureRef(owner, {}, valid=False)
+    signature = procedure.get('signature')
+    parts = signature.get('parts') if isinstance(signature, dict) else None
+    if not isinstance(parts, list):
+        return ProcedureRef(owner, {}, valid=False)
+    parameters: dict[str, str] = {}
+    valid = True
+    for part in parts:
+        if not isinstance(part, dict):
+            valid = False
+            continue
+        kind = part.get('kind')
+        if kind == 'label':
+            continue
+        if kind != 'parameter':
+            valid = False
+            continue
+        local_key, param_type = part.get('localKey'), part.get('parameterType')
+        if is_logical_id(local_key) and isinstance(param_type, str):
+            parameters[local_key] = param_type
+        else:
+            valid = False
+    return ProcedureRef(owner, parameters, valid=valid)
 
 
 @dataclass
@@ -196,7 +217,7 @@ class _Checker:
         return True
 
     def identity(self, value: object, path: str) -> bool:
-        if not isinstance(value, str) or len(value) > 128 or not _ID.fullmatch(value):
+        if not is_logical_id(value):
             self.issue(path, 'identity', 'logical IDs must use letters, digits, dots, colons, dashes or underscores')
             return False
         return True
@@ -609,6 +630,8 @@ def _comment_text(c: _Checker, value: object, path: str) -> None:
     if not isinstance(value, str) or not value or '\0' in value or \
             len(value.encode('utf-16-le', 'surrogatepass')) // 2 > _EDITOR_TEXT_LIMIT:
         c.issue(path, 'shape', f'expected a nonempty string of at most {_EDITOR_TEXT_LIMIT} characters')
+    elif any(line.endswith(' // _twconfig_') for line in value.replace('\r\n', '\n').split('\n')):
+        c.issue(path, 'shape', 'ordinary comment text cannot end a line with the TurboWarp settings marker')
 
 
 # placed: a detached note has no block to sit beside, so it needs x & y
@@ -740,7 +763,7 @@ class _GraphChecker(_Checker):
             row = self.catalog.descriptor(node.get('opcode'), self.scope.extension_profile)
             continuing = node.get('opcode') == 'control_stop' and any(
                 isinstance(f, dict) and f.get('name') == 'STOP_OPTION' and isinstance(f.get('value'), dict)
-                and f['value'].get('value') == 'other scripts in sprite' for f in node.get('fields') or [])
+                and f['value'].get('value') == 'other scripts in sprite' for f in _rows(node.get('fields')))
             if row is not None and row['context']['mustTerminateSequence'] and not continuing:
                 self.issue(f'{path}/blocks/{i}', 'sequence-terminal', 'terminal block must end its sequence')
 
@@ -920,7 +943,7 @@ class _GraphChecker(_Checker):
                 if key in seen:
                     self.issue(p, 'duplicate-argument', f'argument {key} appears more than once')
                 seen.add(key)
-                if callee is not None:
+                if callee is not None and callee.valid:
                     kind = callee.parameters.get(key)
                     if kind is None:
                         self.issue(f'{p}/parameterId', 'parameter-scope', f'{key} is not a parameter of the callee')
@@ -936,7 +959,7 @@ class _GraphChecker(_Checker):
             return
         owner = self.scope.owner
         kind = owner.parameters.get(node['parameterId']) if owner else None
-        if kind is None:
+        if kind is None and (owner is None or owner.valid):
             self.issue(path, 'parameter-scope', 'parameter ID does not belong to the owning definition')
         if placement in ('statement', 'eventHat') or (
                 kind is not None and not self.catalog.fits('boolean' if kind == 'boolean' else 'reporter', placement)):
@@ -1037,14 +1060,19 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _load(path: Path, file: str, issues: list[Issue]) -> object | None:
+_LOAD_FAILED = object()
+
+
+def _load(path: Path, file: str, issues: list[Issue]) -> object:
     try:
         return json.loads(path.read_bytes(), parse_constant=_strict_constant, object_pairs_hook=_unique_pairs)
     except FileNotFoundError:
         issues.append(Issue(file, '', 'source-missing', 'declared source is absent'))
+    except OSError as error:
+        issues.append(Issue(file, '', 'source-unreadable', str(error)))
     except (ValueError, UnicodeDecodeError, RecursionError) as error:
         issues.append(Issue(file, '', 'json', str(error)))
-    return None
+    return _LOAD_FAILED
 
 
 def _rows(value: object) -> list:
@@ -1065,7 +1093,7 @@ def validate_workspace(manifest_path: Path, *, scan_unreferenced: bool = False) 
     root = manifest_path.parent
     report = WorkspaceReport(manifest_path)
     manifest = _load(manifest_path, manifest_path.name, report.issues)
-    if manifest is None:
+    if manifest is _LOAD_FAILED:
         return report
     report.issues += validate_manifest(manifest, file=manifest_path.name)
     report.files_checked = 1
@@ -1075,7 +1103,8 @@ def validate_workspace(manifest_path: Path, *, scan_unreferenced: bool = False) 
     for key, kind in (('assetManifestPaths', 'assets'), ('clipManifestPaths', 'clips')):
         for rel in filter(_followable, _rows(manifest.get(key))):
             referenced.add((root / rel).resolve())
-            if (loaded := _load(root / rel, rel, report.issues)) is not None:
+            loaded = _load(root / rel, rel, report.issues)
+            if loaded is not _LOAD_FAILED:
                 report.issues += _validate_side_manifest(loaded, kind, rel)
                 report.files_checked += 1
     profile = manifest.get('extensionProfile') if isinstance(manifest.get('extensionProfile'), str) else None
@@ -1083,19 +1112,21 @@ def validate_workspace(manifest_path: Path, *, scan_unreferenced: bool = False) 
     sources: list[tuple[str, dict, dict, object]] = []
     procedures: dict[str, ProcedureRef] = {}
     for target in targets:
+        target_id = target.get('id') if isinstance(target.get('id'), str) else ''
         for key in ('procedures', 'scripts'):
             for ref in _rows(target.get(key)):
                 if not (isinstance(ref, dict) and isinstance(ref.get('id'), str) and _followable(ref.get('path'))):
                     continue
                 referenced.add((root / ref['path']).resolve())
                 loaded = _load(root / ref['path'], ref['path'], report.issues)
-                if loaded is None:
+                if loaded is _LOAD_FAILED:
                     continue
                 sources.append((key, target, ref, loaded))
                 if key == 'procedures':
-                    procedures[ref['id']] = procedure_ref(target.get('id'), loaded)
+                    procedures[ref['id']] = procedure_ref(target_id, loaded)
     for key, target, ref, loaded in sources:
-        common = {'target_id': target.get('id'), 'target_kind': target.get('kind'), 'procedures': procedures,
+        target_id = target.get('id') if isinstance(target.get('id'), str) else ''
+        common = {'target_id': target_id, 'target_kind': target.get('kind'), 'procedures': procedures,
                   'extension_profile': profile, 'file': ref['path']}
         if key == 'procedures':
             report.issues += validate_procedure(loaded, procedure_id=ref['id'], **common)
@@ -1105,12 +1136,15 @@ def validate_workspace(manifest_path: Path, *, scan_unreferenced: bool = False) 
     editor = manifest.get('editorSourcePath')
     if _followable(editor):
         referenced.add((root / editor).resolve())
-        if (loaded := _load(root / editor, editor, report.issues)) is not None:
+        loaded = _load(root / editor, editor, report.issues)
+        if loaded is not _LOAD_FAILED:
             owners: dict[str, dict[tuple[str, str], EditorOwner]] = {
                 t['id']: {} for t in targets if isinstance(t.get('id'), str)}
             for key, target, ref, source in sources:
-                kind = 'procedure' if key == 'procedures' else 'script'
-                owners.get(target.get('id'), {})[(kind, ref['id'])] = editor_owner(source)
+                target_id = target.get('id')
+                if isinstance(target_id, str):
+                    kind = 'procedure' if key == 'procedures' else 'script'
+                    owners.get(target_id, {})[(kind, ref['id'])] = editor_owner(source)
             report.issues += validate_editor_source(loaded, file=editor, owners=owners)
             report.files_checked += 1
     if scan_unreferenced:

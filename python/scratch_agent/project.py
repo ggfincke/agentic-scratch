@@ -1,10 +1,12 @@
 # python/scratch_agent/project.py
 # projects, stage & sprites, declarations & typed workspace v2 output that the toolkit compiles
 
+import functools
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._ids import encode_id_segment
 from .js_compat import js_dumps
 from .media import Costume, CostumeSheet, Sound, check_id, default_costume, media_file, sha256, slug
 
@@ -61,9 +63,24 @@ class _Source:
     anchored: tuple = ()
 
 
-# * a hat opcode starts an event script; any other lone block is a statement sequence
-def _is_hat(opcode: str) -> bool:
-    return opcode.startswith('event_when') or opcode == 'control_start_as_clone'
+# * catalog hat opcodes cover core & permitted extension hats; profile authorization stays in validation
+@functools.cache
+def _hat_opcodes() -> frozenset[str]:
+    from .catalog import load_catalog
+    catalog = load_catalog()
+    rows = [row for table in (catalog.standard, *catalog.profiles.values()) for row in table.values()]
+    return frozenset(
+        row['opcode'] for row in rows
+        if row['shape'] == 'hat' and row['availability'] == 'supported' and row['safeBuilderKind'] == 'ordinaryBlock'
+    )
+
+
+def _is_hat(opcode: object) -> bool:
+    return isinstance(opcode, str) and opcode in _hat_opcodes()
+
+
+def _duplicates(values) -> list:
+    return sorted(value for value, count in Counter(values).items() if count > 1)
 
 
 def _script(root: dict) -> dict:
@@ -81,7 +98,7 @@ def _source_of(item, owner_id: str, index: int) -> _Source:
         file = item
     elif isinstance(item, dict) and 'rootKind' in item:
         file = _script(item)
-    elif isinstance(item, dict) and item.get('nodeKind') == 'ordinary' and _is_hat(str(item.get('opcode'))):
+    elif isinstance(item, dict) and item.get('nodeKind') == 'ordinary' and _is_hat(item.get('opcode')):
         file = _script({'rootKind': 'eventScript', 'hat': item})
     elif isinstance(item, dict) and 'nodeKind' in item:
         file = _script({'rootKind': 'statementSequence', 'value': {'blocks': [item]}})
@@ -321,13 +338,15 @@ class Project:
         """Write the workspace (default .scratch-agent/<slug>) & return its absolute manifest path."""
         root = Path(directory) if directory is not None else Path('.scratch-agent') / self.slug
         manifest, files = self.workspace()
+        manifest_bytes = _json_bytes(manifest, MANIFEST_NAME)
+        root.mkdir(parents=True, exist_ok=True)
         for relative, data in files.items():
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists() or path.read_bytes() != data:
                 path.write_bytes(data)
         manifest_path = root / MANIFEST_NAME
-        manifest_path.write_bytes(_json_bytes(manifest, MANIFEST_NAME))
+        manifest_path.write_bytes(manifest_bytes)
         return manifest_path.resolve()
 
     def validate(self, directory: Path | str | None = None):
@@ -360,8 +379,8 @@ class _Assembly:
 
     def run(self) -> tuple[dict, dict[str, bytes]]:
         project = self.project
-        for label, values in (('name', [t.name for t in project.targets]), ('id', [t.id for t in project.targets])):
-            repeated = sorted({value for value in values if values.count(value) > 1})
+        for label, values in (('name', (t.name for t in project.targets)), ('id', (t.id for t in project.targets))):
+            repeated = _duplicates(values)
             if repeated:
                 raise WorkspaceError(f'targets repeat the {label}s {repeated}')
         for sprite in project.sprites:
@@ -402,10 +421,11 @@ class _Assembly:
     def _sources(self, target: Target) -> list[tuple[_Source, _Refs]]:
         walked = []
         for source in target.sources:
-            owner = self.source_ids.setdefault(source.id, target.name)
-            if owner != target.name or any(other.id == source.id for other, _ in walked):
+            if source.id in self.source_ids:
+                owner = self.source_ids[source.id]
                 raise WorkspaceError(f'{source.kind} id {source.id!r} is used twice ({owner!r}, {target.name!r}); '
                                      'logical ids are workspace-wide, so give each its own id')
+            self.source_ids[source.id] = target.name
             refs = _Refs()
             _walk(source.file, refs)
             walked.append((source, refs))
@@ -455,7 +475,7 @@ class _Assembly:
             rows.append({**owner, 'anchor': row['anchor'], 'text': row.get('text'), **_placed(row.get('layout'))})
         rows += [{**owner, 'anchor': note.alias, 'text': note.text, **_placed(note.layout)} for note in refs.notes]
         if rows:
-            repeated = sorted(alias for alias, count in Counter(local_aliases(source.file)).items() if count > 1)
+            repeated = _duplicates(local_aliases(source.file))
             if repeated:
                 raise WorkspaceError(f'{target.name!r} {source.kind} {source.id!r} repeats the local aliases '
                                      f'{repeated}; an aliased block can sit in one place only')
@@ -529,8 +549,7 @@ class _Assembly:
             self._media(target, sound)
             sound_rows.append({'assetId': sound.id, 'name': sound.name})
         for label, rows in (('costume', costume_rows), ('sound', sound_rows)):
-            names = [row['name'] for row in rows]
-            repeated = sorted({name for name in names if names.count(name) > 1})
+            repeated = _duplicates(row['name'] for row in rows)
             if repeated:
                 raise WorkspaceError(f'{target.name!r} repeats the {label} names {repeated}')
         own = [row['name'] for row in costume_rows]
@@ -540,9 +559,10 @@ class _Assembly:
 
     def _source_entries(self, target: Target, sources, kind: str, key: str) -> list[dict]:
         entries = []
+        target_segment = encode_id_segment(target.id)
         for source, _ in sources:
             if source.kind == kind:
-                path = f'{key}/{target.id}/{source.id.replace(":", "_")}.json'
+                path = f'{key}/{target_segment}/{encode_id_segment(source.id)}.json'
                 self._file(path, _json_bytes(source.file, f'{target.name!r} {kind} {source.id!r}'))
                 entries.append({'id': source.id, 'path': path})
         return entries

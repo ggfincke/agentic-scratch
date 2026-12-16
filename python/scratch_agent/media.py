@@ -11,8 +11,9 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._ids import is_logical_id
+
 # * logical ids follow the workspace manifest rule (packages/ir/src/authoring/workspace-validation.ts identity)
-_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$')
 _SLUG_DROP = re.compile(r'[^A-Za-z0-9._:-]+')
 
 
@@ -25,7 +26,7 @@ def slug(text: str) -> str:
 
 
 def check_id(value: str, what: str) -> str:
-    if not isinstance(value, str) or len(value) > 128 or not _ID.match(value):
+    if not is_logical_id(value):
         raise ValueError(f'{what} id {value!r} must be 1-128 letters, digits, dots, colons, dashes or underscores, '
                          'starting w/ a letter or digit')
     return value

@@ -325,4 +325,3 @@ def coalesce(value, default):
 # a number-keyed map's entry: python keys by int, json by '1', & js reads both as one key
 def keyed(mapping, key):
     return mapping[key] if key in mapping else mapping.get(js_string(key))
-

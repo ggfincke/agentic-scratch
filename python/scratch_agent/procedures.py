@@ -4,10 +4,10 @@
 import re
 from dataclasses import dataclass
 
+from scratch_agent._ids import is_logical_id
 from scratch_agent.blocks import CATALOG, Block, input_
 from scratch_agent.js_compat import flatten_truthy
 
-_LOCAL_KEY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$')
 _KEY_INVALID = re.compile(r'[^A-Za-z0-9._:-]')
 
 
@@ -15,10 +15,13 @@ def call(id):
     return {'nodeKind': 'procedureCall', 'procedureId': id, 'arguments': []}
 
 
-def procedure(id, body, warp=True, *, label=None, comment=None):
+def procedure(id, body=None, warp=True, *, label=None, comment=None):
     signature = {'parts': [{'kind': 'label', 'text': label if label is not None else id.replace('_', ' ')}], 'warp': warp}
-    entry = {'id': id, 'file': {'schemaVersion': 2, 'kind': 'procedure', 'signature': signature,
-                             'body': {'blocks': flatten_truthy(body)}}}
+    blocks = flatten_truthy(body)
+    file = {'schemaVersion': 2, 'kind': 'procedure', 'signature': signature}
+    if blocks:
+        file['body'] = {'blocks': blocks}
+    entry = {'id': id, 'file': file}
     # editor notes ride beside typed source; the host attaches them after compilation
     if comment is not None:
         entry['editorComment'] = comment
@@ -43,7 +46,7 @@ def _key(name, key):
     if key is None:
         key = _KEY_INVALID.sub('_', name)
         key = key if key[:1].isalnum() else 'p' + key
-    if not _LOCAL_KEY.match(key) or len(key) > 128:
+    if not is_logical_id(key):
         raise ValueError(f'parameter key {key!r} must use letters, digits, dots, colons, dashes or underscores')
     return key
 
@@ -108,8 +111,7 @@ class Procedure(dict):
         if len(set(keys)) != len(keys) or len(set(names)) != len(names):
             raise ValueError(f'procedure {id!r} repeats a parameter key or name')
         signature = {'parts': [self._part(part) for part in parts], 'warp': warp}
-        super().__init__(id=id, file={'schemaVersion': 2, 'kind': 'procedure', 'signature': signature,
-                                      'body': {'blocks': []}})
+        super().__init__(id=id, file={'schemaVersion': 2, 'kind': 'procedure', 'signature': signature})
         if comment is not None:
             self['editorComment'] = comment
         self.builder = builder
@@ -134,7 +136,10 @@ class Procedure(dict):
         """Set the body from a list, or from a callable given one reporter per parameter in signature order."""
         blocks = flatten_truthy(body(*self.params) if callable(body) else body)
         _check_scope(blocks, self['id'])
-        self['file']['body']['blocks'] = blocks
+        if blocks:
+            self['file']['body'] = {'blocks': blocks}
+        else:
+            self['file'].pop('body', None)
         return self
 
     def _argument(self, parameter, value):
