@@ -13,6 +13,7 @@ import {
 import { createRequire } from 'node:module'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 
 import {
   type AuthoritativeBuildStamp,
@@ -131,6 +132,87 @@ const LINUX_LOCAL_FS_TYPES: readonly number[] = [
   0xca451a4e, 0xf2f52010,
 ]
 
+const BROWSER_PROBE_TIMEOUT_MS = 15_000
+const BROWSER_CLOSE_TIMEOUT_MS = 5_000
+const MAX_ERROR_MESSAGE_CHARS = 400
+const RENDERED_BROWSER_GL_ARGS: readonly string[] = Object.freeze([
+  '--use-gl=angle',
+  '--use-angle=swiftshader',
+  '--enable-unsafe-swiftshader',
+  '--ignore-gpu-blocklist',
+])
+
+interface PlaywrightBrowserLike
+{
+  version?: () => string
+  close: () => Promise<void>
+}
+
+interface PlaywrightChromiumLike
+{
+  executablePath?: () => string
+  launch?: (options: {
+    headless: boolean
+    timeout: number
+    args: string[]
+  }) => Promise<PlaywrightBrowserLike>
+}
+
+function stripAnsiAndControlChars(input: string): string
+{
+  return stripVTControlCharacters(input)
+    .replace(/\r\n?/g, '\n')
+    .replace(/(?![\n\t])\p{Cc}/gu, '')
+}
+
+function sanitizeBoundedError(
+  input: string,
+  maxChars: number = MAX_ERROR_MESSAGE_CHARS
+): string
+{
+  const collapsed = stripAnsiAndControlChars(input).replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(0, maxChars - 3))}...`
+}
+
+function sanitizePlaywrightError(input: string): string
+{
+  const cleaned = stripAnsiAndControlChars(input)
+  const lines = cleaned
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^[╔╚║═─┌└│]+/u.test(line))
+  const joined = lines.length > 0 ? lines.join(' | ') : cleaned
+  return sanitizeBoundedError(joined)
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T>
+{
+  let timer: NodeJS.Timeout | undefined
+  try
+  {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) =>
+      {
+        timer = setTimeout(() =>
+        {
+          reject(new Error(`${label} timed out after ${String(timeoutMs)}ms`))
+        }, timeoutMs)
+        timer.unref()
+      }),
+    ])
+  }
+  finally
+  {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 function probeCommand(
   command: string,
   args: readonly string[],
@@ -151,7 +233,7 @@ function probeCommand(
       status: result.status,
       stdout: (result.stdout ?? '').trim(),
       stderr: (result.stderr ?? '').trim(),
-      error: err.message,
+      error: sanitizeBoundedError(err.message),
     }
   }
   return {
@@ -243,13 +325,21 @@ function checkNpm(toolkitRoot: string, identity: ToolkitIdentity): DoctorCheck
     problems.push(`lockfile drift: ${preview}`)
   }
 
+  const npmRemediation = ok
+    ? null
+    : version === null
+      ? 'Install Node.js with npm on PATH, then run `npm ci` in the toolkit repository.'
+      : !lockSync.lockfilePresent
+        ? 'Restore `package-lock.json` and run `npm ci` in the toolkit repository.'
+        : 'Run `npm ci` in the toolkit repository.'
+
   return {
     id: 'npm',
     name: 'npm & dependencies',
     required: true,
     status: ok ? 'ok' : 'fail',
     summary: ok ? `npm ${version} w/ synced node_modules` : problems.join('; '),
-    remediation: ok ? null : 'Run `npm ci` in the toolkit repository.',
+    remediation: npmRemediation,
     details: {
       version,
       lockfilePresent: lockSync.lockfilePresent,
@@ -419,6 +509,18 @@ function checkUvPython(toolkitRoot: string): {
     ok && (!pyprojectPresent || scratchAgentVersion !== null)
   const syncCmd = 'uv sync --locked'
 
+  const uvRemediation = ok
+    ? null
+    : uvVersion === null
+      ? pyprojectPresent
+        ? `Install uv and Python 3.14, then run \`${syncCmd}\`.`
+        : 'Install uv and Python 3.14 (`uv python install 3.14`).'
+      : !pythonIs314
+        ? pyprojectPresent
+          ? `Install Python 3.14 (\`uv python install 3.14\`) and run \`${syncCmd}\`.`
+          : 'Install Python 3.14 (`uv python install 3.14`).'
+        : `Run \`${syncCmd}\` to sync the Python 3.14 \`.venv\` and editable \`scratch-agent\` package.`
+
   return {
     pythonAuthoringReady,
     check: {
@@ -429,11 +531,7 @@ function checkUvPython(toolkitRoot: string): {
       summary: ok
         ? `${uvVersion}, Python ${pythonVersion}${scratchAgentVersion ? `, scratch-agent ${scratchAgentVersion} (.venv)` : ''}`
         : problems.join('; '),
-      remediation: ok
-        ? null
-        : uvVersion === null
-          ? 'Install uv and Python 3.14, then run `uv sync --locked`.'
-          : `Install Python 3.14 (uv python install 3.14) and run \`${syncCmd}\`.`,
+      remediation: uvRemediation,
       details: {
         uvVersion,
         pinnedPython,
@@ -452,6 +550,11 @@ function checkUvPython(toolkitRoot: string): {
 function checkBuildStamp(verification: BuildStampVerification): DoctorCheck
 {
   const ok = verification.valid
+  const remediation = ok
+    ? null
+    : verification.current.revision.status === 'error'
+      ? 'Fix the Git repository inspection error, then run `npm run build:authoritative` to rebuild & stamp the toolkit.'
+      : 'Run `npm run build:authoritative` to rebuild & stamp the toolkit.'
   return {
     id: 'build-stamp',
     name: 'Authoritative build stamp',
@@ -460,9 +563,7 @@ function checkBuildStamp(verification: BuildStampVerification): DoctorCheck
     summary: ok
       ? `valid stamp (${verification.current.identitySha256.slice(0, 12)}, stamped ${verification.stamp?.stampedAt ?? 'unknown'})`
       : `${verification.status}: ${verification.reasons.join('; ')}`,
-    remediation: ok
-      ? null
-      : 'Run `npm run build:authoritative` to rebuild & stamp the toolkit.',
+    remediation,
     details: {
       status: verification.status,
       stampPath: verification.stampPath,
@@ -475,13 +576,13 @@ function checkBuildStamp(verification: BuildStampVerification): DoctorCheck
   }
 }
 
-function checkPlaywrightBrowser(
+async function checkPlaywrightBrowser(
   toolkitRoot: string,
   identity: ToolkitIdentity
-): {
+): Promise<{
   check: DoctorCheck
   browserReady: boolean
-}
+}>
 {
   const missingBundles = REQUIRED_BROWSER_BUNDLES.filter((relPath) =>
     identity.missingDistOutputs.includes(relPath)
@@ -490,62 +591,150 @@ function checkPlaywrightBrowser(
   let executablePath: string | null = null
   let executableExists = false
   let executableRunnable = false
-  let browserIdentity: string | null = null
+  let executableIdentity: string | null = null
+  let headlessLaunchReady = false
+  let browserVersion: string | null = null
+  let launchDurationMs: number | null = null
+  let launchError: string | null = null
   let loadError: string | null = null
+  let chromium: PlaywrightChromiumLike | null = null
 
   try
   {
     const req = createRequire(join(toolkitRoot, 'package.json'))
-    const pw = req('playwright') as {
-      chromium?: { executablePath?: () => string }
-    }
-    if (typeof pw.chromium?.executablePath !== 'function')
-      throw new Error('playwright chromium.executablePath is unavailable')
-    executablePath = pw.chromium.executablePath()
-    executableExists = existsSync(executablePath)
-    if (executableExists)
+    const pw = req('playwright') as { chromium?: PlaywrightChromiumLike }
+    if (typeof pw.chromium?.launch !== 'function')
+      throw new Error('playwright chromium.launch is unavailable')
+    chromium = pw.chromium
+
+    if (typeof pw.chromium.executablePath === 'function')
     {
-      if (process.platform === 'win32')
+      executablePath = pw.chromium.executablePath()
+      executableExists = existsSync(executablePath)
+      if (executableExists)
       {
-        executableRunnable = true
-      }
-      else
-      {
-        try
+        if (process.platform === 'win32')
         {
-          accessSync(executablePath, constants.X_OK)
           executableRunnable = true
         }
-        catch
+        else
         {
-          executableRunnable = false
+          try
+          {
+            accessSync(executablePath, constants.X_OK)
+            executableRunnable = true
+          }
+          catch
+          {
+            executableRunnable = false
+          }
         }
+        const match = executablePath
+          .split(/[\\/]/u)
+          .find((segment) =>
+            /^chromium(?:_headless_shell)?-\d+$/u.test(segment)
+          )
+        executableIdentity = match ?? 'chromium-bundled'
       }
-      const match = executablePath
-        .split(/[\\/]/u)
-        .find((segment) => /^chromium(?:_headless_shell)?-\d+$/u.test(segment))
-      browserIdentity = match ?? 'chromium-bundled'
     }
   }
   catch (err)
   {
-    loadError = err instanceof Error ? err.message : String(err)
+    loadError = sanitizeBoundedError(
+      err instanceof Error ? err.message : String(err)
+    )
   }
+
+  // probe actual headless launch + close w/ rendered lane GL args under timeout
+  if (loadError === null && chromium?.launch)
+  {
+    const started = Date.now()
+    let browser: PlaywrightBrowserLike | null = null
+    let outerTimedOut = false
+    const launchPromise = chromium.launch({
+      headless: true,
+      timeout: BROWSER_PROBE_TIMEOUT_MS,
+      args: [...RENDERED_BROWSER_GL_ARGS],
+    })
+    void launchPromise.then(
+      (lateBrowser) =>
+      {
+        if (outerTimedOut) void lateBrowser.close().catch(() =>
+        {})
+      },
+      () =>
+      {}
+    )
+    try
+    {
+      browser = await withTimeout(
+        launchPromise,
+        BROWSER_PROBE_TIMEOUT_MS + 2_000,
+        'Playwright headless Chromium launch'
+      )
+      browserVersion =
+        typeof browser.version === 'function' ? browser.version() : null
+      await withTimeout(
+        browser.close(),
+        BROWSER_CLOSE_TIMEOUT_MS,
+        'Playwright headless Chromium close'
+      )
+      browser = null
+      headlessLaunchReady = true
+    }
+    catch (err)
+    {
+      outerTimedOut = true
+      launchError = sanitizePlaywrightError(
+        err instanceof Error ? err.message : String(err)
+      )
+      if (browser !== null)
+      {
+        try
+        {
+          await withTimeout(
+            browser.close(),
+            BROWSER_CLOSE_TIMEOUT_MS,
+            'Playwright headless Chromium close'
+          )
+        }
+        catch
+        {
+          // preserve the primary launch/close diagnostic
+        }
+      }
+    }
+    finally
+    {
+      launchDurationMs = Date.now() - started
+    }
+  }
+
+  const browserIdentity =
+    executableIdentity ??
+    (headlessLaunchReady ? 'chromium-headless-shell' : null)
 
   const problems: string[] = []
   if (loadError !== null) problems.push(`playwright load failed: ${loadError}`)
-  else if (!executableExists)
+  else if (!headlessLaunchReady)
     problems.push(
-      `Playwright Chromium binary not installed (${executablePath ?? 'unknown path'})`
-    )
-  else if (!executableRunnable)
-    problems.push(
-      `Playwright Chromium binary is not executable (${executablePath})`
+      `Playwright headless Chromium launch failed: ${launchError ?? 'unknown error'}`
     )
   if (missingBundles.length > 0)
     problems.push(`missing browser bundles: ${missingBundles.join(', ')}`)
 
   const ok = problems.length === 0
+  const remediation = ok
+    ? null
+    : loadError !== null
+      ? 'Run `npm ci` to install Playwright, then `npx playwright install chromium`.'
+      : !headlessLaunchReady && missingBundles.length > 0
+        ? 'Run `npx playwright install chromium` (and `npx playwright install-deps chromium` on Linux if needed), then `npm run build:authoritative`.'
+        : !headlessLaunchReady
+          ? 'Run `npx playwright install chromium` (and `npx playwright install-deps chromium` on Linux if needed).'
+          : 'Run `npm run build:authoritative` to build browser bundles.'
+
+  const versionNote = browserVersion ? `, Chromium ${browserVersion}` : ''
   return {
     browserReady: ok,
     check: {
@@ -554,19 +743,19 @@ function checkPlaywrightBrowser(
       required: true,
       status: ok ? 'ok' : 'fail',
       summary: ok
-        ? `playwright ${playwrightVersion ?? 'unknown'} (${browserIdentity})`
+        ? `playwright ${playwrightVersion ?? 'unknown'} (${browserIdentity ?? 'chromium-headless'}${versionNote}; headless launch verified)`
         : problems.join('; '),
-      remediation: ok
-        ? null
-        : missingBundles.length > 0 && executableRunnable
-          ? 'Run `npm run build:authoritative` to build browser bundles.'
-          : 'Run `npx playwright install chromium` (and `npx playwright install-deps chromium` on Linux if needed).',
+      remediation,
       details: {
         playwrightVersion,
         executablePath,
         executableExists,
         executableRunnable,
         browserIdentity,
+        headlessLaunchReady,
+        browserVersion,
+        launchDurationMs,
+        launchError,
         missingBundles,
         loadError,
       },
@@ -616,7 +805,7 @@ async function checkTurboWarpExtensions(toolkitRoot: string): Promise<{
   catch (err)
   {
     problems.push(
-      `could not load @scratch-agent/sb3 allowlist (${err instanceof Error ? err.message : String(err)})`
+      `could not load @scratch-agent/sb3 allowlist (${sanitizeBoundedError(err instanceof Error ? err.message : String(err))})`
     )
   }
 
@@ -641,7 +830,7 @@ async function checkTurboWarpExtensions(toolkitRoot: string): Promise<{
     catch (err)
     {
       problems.push(
-        `unreadable SOURCES.json (${err instanceof Error ? err.message : String(err)})`
+        `unreadable SOURCES.json (${sanitizeBoundedError(err instanceof Error ? err.message : String(err))})`
       )
     }
   }
@@ -901,7 +1090,9 @@ async function checkFsExt(toolkitRoot: string): Promise<{
     }
     catch (err)
     {
-      error = err instanceof Error ? err.message : String(err)
+      error = sanitizeBoundedError(
+        err instanceof Error ? err.message : String(err)
+      )
     }
   }
 
@@ -1015,7 +1206,7 @@ export async function runDoctor(options?: {
   const npmCheck = checkNpm(toolkitRoot, identity)
   const uvResult = checkUvPython(toolkitRoot)
   const stampCheck = checkBuildStamp(stampVerification)
-  const browserResult = checkPlaywrightBrowser(toolkitRoot, identity)
+  const browserResult = await checkPlaywrightBrowser(toolkitRoot, identity)
   const extensionsResult = await checkTurboWarpExtensions(toolkitRoot)
   const fsExtResult = await checkFsExt(toolkitRoot)
   const ffmpegResult = checkFfmpeg(toolkitRoot)
@@ -1107,9 +1298,12 @@ export async function runDoctor(options?: {
 export function formatDoctorReport(report: DoctorReport): string
 {
   const lines: string[] = []
-  const rev = report.identity.revision.head
-    ? `${report.identity.revision.head.slice(0, 12)}${report.identity.revision.dirty ? ' (dirty)' : ''}`
-    : 'non-git'
+  const rev =
+    report.identity.revision.status === 'error'
+      ? `git-error (${report.identity.revision.error ?? 'unknown error'})`
+      : report.identity.revision.head
+        ? `${report.identity.revision.head.slice(0, 12)}${report.identity.revision.dirty ? ' (dirty)' : ''}`
+        : 'non-git'
   lines.push(
     `agentic-scratch doctor: ${report.ok ? 'OK' : 'FAILED'} ` +
       `(${String(report.summary.ok)} ok, ${String(report.summary.warn)} warn, ${String(report.summary.fail)} fail)`
@@ -1155,7 +1349,7 @@ function usage(): string
     '  --json              emit structured JSON on stdout',
     '  --strict            exit 1 on optional capability warnings as well as failures',
     '  --root <dir>        override toolkit root directory',
-    '  --stamp-path <file> override build stamp file path',
+    '  --stamp-path <file> override build stamp path (outside repo or git-ignored/skipped)',
     '  -h, --help          show this help message',
   ].join('\n')
 }
@@ -1251,7 +1445,9 @@ async function runCli(argv: readonly string[]): Promise<number>
     }
     catch (err)
     {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = sanitizeBoundedError(
+        err instanceof Error ? err.message : String(err)
+      )
       const result: StampCommandResult = {
         ok: false,
         stampPath: args.stampPath ?? '.tmp/authoritative-build-stamp.json',

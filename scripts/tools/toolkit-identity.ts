@@ -1,7 +1,7 @@
 // scripts/tools/toolkit-identity.ts
 // compute deterministic toolkit identity & authoritative build stamps
 
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
@@ -10,10 +10,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 
 import { portableRelativePath } from '../lib/path.js'
 
@@ -77,12 +80,28 @@ interface PackageJsonShape
   optionalDependencies?: Record<string, string>
 }
 
+const RESERVED_STAMP_ROOT_FILES = new Set([
+  ...BUILD_CONFIG_PATHS,
+  'package.json',
+  'package-lock.json',
+  'pyproject.toml',
+  'uv.lock',
+  '.nvmrc',
+  '.python-version',
+])
+
+const MAX_ERROR_MESSAGE_CHARS = 300
+
+export type ToolkitRevisionStatus = 'ok' | 'non-git' | 'error'
+
 export interface ToolkitRevisionIdentity
 {
+  readonly status: ToolkitRevisionStatus
   readonly isGitRepo: boolean
   readonly head: string | null
   readonly dirty: boolean
   readonly dirtyDigest: string | null
+  readonly error: string | null
 }
 
 export interface ToolkitPackageDigest
@@ -321,18 +340,107 @@ function isDistDeclarationFile(name: string): boolean
   )
 }
 
-function runGit(toolkitRoot: string, args: readonly string[]): Buffer | null
+function stripAnsiAndControlChars(input: string): string
+{
+  return stripVTControlCharacters(input)
+    .replace(/\r\n?/g, '\n')
+    .replace(/(?![\n\t])\p{Cc}/gu, '')
+}
+
+function sanitizeBoundedError(
+  input: string,
+  maxChars: number = MAX_ERROR_MESSAGE_CHARS
+): string
+{
+  const collapsed = stripAnsiAndControlChars(input).replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(0, maxChars - 3))}...`
+}
+
+interface GitCommandResult
+{
+  readonly ok: boolean
+  readonly stdout: Buffer
+  readonly stderr: string
+  readonly status: number | null
+  readonly code: string | null
+  readonly error: string | null
+}
+
+function runGit(
+  toolkitRoot: string,
+  args: readonly string[]
+): GitCommandResult
+{
+  const result = spawnSync('git', ['--no-pager', '-C', toolkitRoot, ...args], {
+    maxBuffer: 1 << 28,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, LC_ALL: 'C' },
+  })
+  const stdout = Buffer.isBuffer(result.stdout)
+    ? result.stdout
+    : Buffer.alloc(0)
+  const rawStderr = Buffer.isBuffer(result.stderr)
+    ? result.stderr.toString('utf8')
+    : ''
+  const stderr = sanitizeBoundedError(rawStderr)
+
+  const failure = result.error as NodeJS.ErrnoException | undefined
+  const error = failure
+    ? sanitizeBoundedError(failure.message)
+    : result.signal
+      ? `terminated by signal ${result.signal}`
+      : result.status !== 0
+        ? stderr || `git exited w/ status ${String(result.status)}`
+        : null
+  return {
+    ok: error === null,
+    stdout,
+    stderr,
+    status: result.status,
+    code: failure?.code ?? null,
+    error,
+  }
+}
+
+function hasGitMarker(dir: string): boolean
 {
   try
   {
-    return execFileSync('git', ['-C', toolkitRoot, ...args], {
-      maxBuffer: 1 << 28,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    lstatSync(join(dir, '.git'))
+    return true
   }
   catch
   {
-    return null
+    return false
+  }
+}
+
+function hasAncestorGitMarker(startDir: string): boolean
+{
+  let current = resolve(startDir)
+  for (let depth = 0; depth < 256; depth += 1)
+  {
+    if (hasGitMarker(current)) return true
+    const parent = dirname(current)
+    if (parent === current) return false
+    current = parent
+  }
+  return false
+}
+
+function revisionError(
+  error: string,
+  head: string | null = null
+): ToolkitRevisionIdentity
+{
+  return {
+    status: 'error',
+    isGitRepo: true,
+    head,
+    dirty: false,
+    dirtyDigest: null,
+    error: sanitizeBoundedError(error),
   }
 }
 
@@ -340,50 +448,136 @@ export function readToolkitRevision(
   toolkitRoot: string = DEFAULT_TOOLKIT_ROOT
 ): ToolkitRevisionIdentity
 {
-  const headBuf = runGit(toolkitRoot, ['rev-parse', 'HEAD'])
-  if (!headBuf)
-    return { isGitRepo: false, head: null, dirty: false, dirtyDigest: null }
+  const root = resolve(toolkitRoot)
+  const insideRes = runGit(root, ['rev-parse', '--is-inside-work-tree'])
+  if (!insideRes.ok)
+  {
+    const nonRepoDetected =
+      insideRes.code === 'ENOENT'
+        ? !hasAncestorGitMarker(root)
+        : insideRes.status === 128 &&
+          /not a git repository \(or any /i.test(insideRes.stderr) &&
+          !hasAncestorGitMarker(root)
+    if (nonRepoDetected)
+    {
+      return {
+        status: 'non-git',
+        isGitRepo: false,
+        head: null,
+        dirty: false,
+        dirtyDigest: null,
+        error: null,
+      }
+    }
+    const detail =
+      insideRes.code === 'ENOENT'
+        ? 'git executable not found while inspecting a git repository'
+        : `git rev-parse --is-inside-work-tree failed: ${insideRes.error ?? 'unknown error'}`
+    return revisionError(detail)
+  }
 
-  const head = headBuf.toString('utf8').trim()
-  const diffBuf =
-    runGit(toolkitRoot, ['diff', '--binary', 'HEAD']) ?? Buffer.alloc(0)
-  const untrackedBuf =
-    runGit(toolkitRoot, ['ls-files', '--others', '--exclude-standard', '-z']) ??
-    Buffer.alloc(0)
-  const untracked = untrackedBuf
+  if (insideRes.stdout.toString('utf8').trim() !== 'true')
+    return revisionError(
+      'toolkit root is inside a git repository without a work tree'
+    )
+
+  const headRes = runGit(root, ['rev-parse', '--verify', 'HEAD'])
+  if (!headRes.ok)
+    return revisionError(
+      `git rev-parse HEAD failed: ${headRes.error ?? 'unknown error'}`
+    )
+
+  const head = headRes.stdout.toString('utf8').trim()
+  if (!/^[0-9a-f]{40,64}$/i.test(head))
+    return revisionError(`unexpected git HEAD format: ${head}`)
+
+  // disable external diff, textconv, & color so git config cannot skew digests
+  const diffRes = runGit(root, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-color',
+    '--binary',
+    'HEAD',
+  ])
+  if (!diffRes.ok)
+    return revisionError(
+      `git diff HEAD failed: ${diffRes.error ?? 'unknown error'}`,
+      head
+    )
+
+  const untrackedRes = runGit(root, [
+    'ls-files',
+    '--others',
+    '--exclude-standard',
+    '-z',
+  ])
+  if (!untrackedRes.ok)
+    return revisionError(
+      `git ls-files failed: ${untrackedRes.error ?? 'unknown error'}`,
+      head
+    )
+
+  const diffBuf = diffRes.stdout
+  const untracked = untrackedRes.stdout
     .toString('utf8')
     .split('\0')
     .filter((entry) => entry.length > 0 && !isSkippedRuntimePath(entry))
     .sort(compareCodeUnits)
 
   if (diffBuf.byteLength === 0 && untracked.length === 0)
-    return { isGitRepo: true, head, dirty: false, dirtyDigest: null }
+  {
+    return {
+      status: 'ok',
+      isGitRepo: true,
+      head,
+      dirty: false,
+      dirtyDigest: null,
+      error: null,
+    }
+  }
 
   const dirty = createHash('sha256')
   dirty.update(`diff\0${String(diffBuf.byteLength)}\0`).update(diffBuf)
   for (const relPath of untracked)
   {
-    const fullPath = join(toolkitRoot, relPath)
-    if (!existsSync(fullPath)) continue
-    const info = lstatSync(fullPath)
-    if (info.isSymbolicLink())
+    const fullPath = join(root, relPath)
+    try
     {
-      const target = readlinkSync(fullPath)
-      dirty.update(`symlink\0${relPath}\0${target}\0`)
+      const info = lstatSync(fullPath)
+      if (info.isSymbolicLink())
+      {
+        const target = readlinkSync(fullPath)
+        dirty.update(`symlink\0${relPath}\0${target}\0`)
+      }
+      else if (info.isFile())
+      {
+        const bytes = readFileSync(fullPath)
+        dirty
+          .update(`file\0${relPath}\0${String(bytes.byteLength)}\0`)
+          .update(bytes)
+      }
+      else
+      {
+        dirty.update(`other\0${relPath}\0`)
+      }
     }
-    else if (info.isFile())
+    catch (err)
     {
-      const bytes = readFileSync(fullPath)
-      dirty
-        .update(`file\0${relPath}\0${String(bytes.byteLength)}\0`)
-        .update(bytes)
+      const msg = err instanceof Error ? err.message : String(err)
+      return revisionError(
+        `failed to read untracked path ${relPath}: ${msg}`,
+        head
+      )
     }
   }
   return {
+    status: 'ok',
     isGitRepo: true,
     head,
     dirty: true,
     dirtyDigest: dirty.digest('hex'),
+    error: null,
   }
 }
 
@@ -767,6 +961,19 @@ export function verifyLockfileMatchesInstalled(
   }
 }
 
+function parseRevision(raw: unknown): ToolkitRevisionIdentity | null
+{
+  if (!isRecord(raw)) return null
+  if (raw.status !== 'ok' && raw.status !== 'non-git') return null
+  if (typeof raw.isGitRepo !== 'boolean' || typeof raw.dirty !== 'boolean')
+    return null
+  if (raw.head !== null && typeof raw.head !== 'string') return null
+  if (raw.dirtyDigest !== null && typeof raw.dirtyDigest !== 'string')
+    return null
+  if (raw.error !== null) return null
+  return raw as unknown as ToolkitRevisionIdentity
+}
+
 function parseStamp(raw: unknown): AuthoritativeBuildStamp | null
 {
   if (!isRecord(raw)) return null
@@ -785,12 +992,122 @@ function parseStamp(raw: unknown): AuthoritativeBuildStamp | null
     typeof raw.identitySha256 !== 'string'
   )
     return null
-  if (!isRecord(raw.revision) || !isRecord(raw.locks)) return null
+  if (!parseRevision(raw.revision) || !isRecord(raw.locks)) return null
   if (!Array.isArray(raw.workspacePackages) || !Array.isArray(raw.packages))
     return null
   if (!isRecord(raw.installedPackages) || !isRecord(raw.optionalPackages))
     return null
   return raw as unknown as AuthoritativeBuildStamp
+}
+
+function resolveRealTargetPath(targetPath: string): string
+{
+  const trailing: string[] = []
+  let probe = resolve(targetPath)
+  for (let depth = 0; depth < 256; depth += 1)
+  {
+    if (existsSync(probe))
+    {
+      let base: string
+      try
+      {
+        base = realpathSync(probe)
+      }
+      catch
+      {
+        base = probe
+      }
+      return trailing.length === 0 ? base : join(base, ...trailing.reverse())
+    }
+    const parent = dirname(probe)
+    if (parent === probe) break
+    trailing.push(probe.slice(parent.length).replace(/^[\\/]+/, ''))
+    probe = parent
+  }
+  return resolve(targetPath)
+}
+
+// reject tracked, hashed, or non-ignored in-tree paths that self-invalidate
+function validateStampDestination(
+  toolkitRoot: string,
+  targetPath: string,
+  revision: ToolkitRevisionIdentity
+): string | null
+{
+  try
+  {
+    const info = lstatSync(targetPath)
+    if (info.isDirectory()) return `stamp path "${targetPath}" is a directory`
+    if (info.isSymbolicLink())
+      return `stamp path "${targetPath}" must not be a symbolic link`
+    if (!info.isFile())
+      return `stamp path "${targetPath}" is not a regular file`
+  }
+  catch (err)
+  {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT')
+    {
+      const msg = err instanceof Error ? err.message : String(err)
+      return `cannot inspect stamp path "${targetPath}": ${sanitizeBoundedError(msg)}`
+    }
+  }
+
+  let realRoot = resolve(toolkitRoot)
+  try
+  {
+    realRoot = realpathSync(realRoot)
+  }
+  catch
+  {
+    // keep resolved root when realpath is unavailable
+  }
+  const realTarget = resolveRealTargetPath(targetPath)
+  const rel = portableRelativePath(realRoot, realTarget)
+  const insideRoot =
+    rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel))
+  if (!insideRoot) return null
+  if (rel === '') return 'stamp path cannot be the toolkit root directory'
+
+  const top = rel.split('/')[0] ?? ''
+  if (top === '.git') return `stamp path "${rel}" must not be inside .git/`
+  if (top === 'packages')
+    return `stamp path "${rel}" must not be inside packages/`
+  if (top === 'node_modules')
+    return `stamp path "${rel}" must not be inside node_modules/`
+  if (RESERVED_STAMP_ROOT_FILES.has(rel))
+    return `stamp path "${rel}" must not overwrite a build config or manifest`
+
+  if (revision.status === 'ok' && revision.isGitRepo)
+  {
+    const trackedRes = runGit(realRoot, [
+      'ls-files',
+      '--error-unmatch',
+      '--',
+      rel,
+    ])
+    if (trackedRes.ok)
+      return `stamp path "${rel}" is tracked by git; write under .tmp/ or outside the repository`
+    if (trackedRes.status !== 1)
+      return `could not check git tracking for stamp path "${rel}": ${trackedRes.error ?? 'unknown error'}`
+
+    if (!isSkippedRuntimePath(rel))
+    {
+      const ignoredRes = runGit(realRoot, ['check-ignore', '-q', '--', rel])
+      if (ignoredRes.ok) return null
+      if (ignoredRes.status === 1)
+      {
+        return (
+          `stamp path "${rel}" is inside the repository and neither git-ignored ` +
+          'nor in a skipped runtime directory (writing it would self-invalidate ' +
+          'the stamp); write under .tmp/ or outside the repository'
+        )
+      }
+      return `could not check git ignore status for stamp path "${rel}": ${ignoredRes.error ?? 'unknown error'}`
+    }
+  }
+
+  return null
 }
 
 export function readAuthoritativeBuildStamp(
@@ -828,7 +1145,9 @@ export function readAuthoritativeBuildStamp(
       status: 'invalid',
       stampPath: targetPath,
       stamp: null,
-      error: err instanceof Error ? err.message : String(err),
+      error: sanitizeBoundedError(
+        err instanceof Error ? err.message : String(err)
+      ),
     }
   }
 }
@@ -840,7 +1159,22 @@ export function writeAuthoritativeBuildStamp(
 {
   const root = resolve(toolkitRoot)
   const current = options?.current ?? computeToolkitIdentity(root)
+  const targetPath = options?.stampPath
+    ? resolve(options.stampPath)
+    : buildStampPath(root)
   const blockers: string[] = []
+  if (current.revision.status === 'error')
+  {
+    blockers.push(
+      `git revision inspection failed: ${current.revision.error ?? 'unknown error'}`
+    )
+  }
+  const destinationError = validateStampDestination(
+    root,
+    targetPath,
+    current.revision
+  )
+  if (destinationError !== null) blockers.push(destinationError)
   if (current.dependencies.missingRequired.length > 0)
   {
     blockers.push(
@@ -868,9 +1202,6 @@ export function writeAuthoritativeBuildStamp(
     throw new Error(`cannot stamp authoritative build: ${blockers.join('; ')}`)
   }
 
-  const targetPath = options?.stampPath
-    ? resolve(options.stampPath)
-    : buildStampPath(root)
   const installedPackages: Record<string, string> = {}
   for (const [name, version] of Object.entries(current.dependencies.required))
   {
@@ -902,8 +1233,23 @@ export function writeAuthoritativeBuildStamp(
 
   mkdirSync(dirname(targetPath), { recursive: true })
   const tempPath = `${targetPath}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`
-  writeFileSync(tempPath, `${JSON.stringify(stamp, null, 2)}\n`, 'utf8')
-  renameSync(tempPath, targetPath)
+  try
+  {
+    writeFileSync(tempPath, `${JSON.stringify(stamp, null, 2)}\n`, 'utf8')
+    renameSync(tempPath, targetPath)
+  }
+  catch (err)
+  {
+    try
+    {
+      unlinkSync(tempPath)
+    }
+    catch
+    {
+      // ignore temp cleanup error
+    }
+    throw err
+  }
   return stamp
 }
 
@@ -935,42 +1281,70 @@ export function verifyAuthoritativeBuildStamp(
 
   if (loaded.status === 'missing')
   {
+    const reasons = [
+      'authoritative build stamp not found; run npm run build:authoritative',
+    ]
+    if (current.revision.status === 'error')
+      reasons.push(
+        `git revision inspection failed: ${current.revision.error ?? 'unknown error'}`
+      )
     return {
       status: 'missing',
       valid: false,
       stampPath: loaded.stampPath,
       stamp: null,
       current,
-      reasons: [
-        'authoritative build stamp not found; run npm run build:authoritative',
-      ],
+      reasons,
     }
   }
   if (loaded.status === 'invalid' || !loaded.stamp)
   {
+    const reasons = [
+      `authoritative build stamp is invalid (${loaded.error ?? 'unreadable'}); run npm run build:authoritative`,
+    ]
+    if (current.revision.status === 'error')
+      reasons.push(
+        `git revision inspection failed: ${current.revision.error ?? 'unknown error'}`
+      )
     return {
       status: 'invalid',
       valid: false,
       stampPath: loaded.stampPath,
       stamp: null,
       current,
-      reasons: [
-        `authoritative build stamp is invalid (${loaded.error ?? 'unreadable'}); run npm run build:authoritative`,
-      ],
+      reasons,
     }
   }
 
   const stamp = loaded.stamp
   const reasons: string[] = []
 
-  if (stamp.revision.head !== current.revision.head)
+  const destinationError = validateStampDestination(
+    root,
+    loaded.stampPath,
+    current.revision
+  )
+  if (destinationError !== null) reasons.push(destinationError)
+
+  if (current.revision.status === 'error')
   {
     reasons.push(
-      `git HEAD changed (${stamp.revision.head ?? 'none'} -> ${current.revision.head ?? 'none'})`
+      `git revision inspection failed: ${current.revision.error ?? 'unknown error'}`
     )
   }
-  if (stamp.revision.dirtyDigest !== current.revision.dirtyDigest)
-    reasons.push('working tree changes differ from the stamped build')
+  else
+  {
+    if (stamp.revision.isGitRepo !== current.revision.isGitRepo)
+      reasons.push('git repository state changed since authoritative build')
+    if (stamp.revision.head !== current.revision.head)
+    {
+      reasons.push(
+        `git HEAD changed (${stamp.revision.head ?? 'none'} -> ${current.revision.head ?? 'none'})`
+      )
+    }
+    if (stamp.revision.dirtyDigest !== current.revision.dirtyDigest)
+      reasons.push('working tree changes differ from the stamped build')
+  }
   if (stamp.buildConfigSha256 !== current.buildConfigSha256)
     reasons.push('build configuration changed since authoritative build')
 

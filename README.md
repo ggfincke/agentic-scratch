@@ -113,7 +113,7 @@ npm run multimodal-bench      # deterministic multimodal acceptance
 npm run drive-observe-bench   # three-case interactive-session acceptance
 ```
 
-Requires **Node 22+**. ESM throughout; relative imports use explicit `.js`
+Requires **Node 24** (see `.nvmrc`). ESM throughout; relative imports use explicit `.js`
 extensions (NodeNext).
 
 ## Scope & trust boundary

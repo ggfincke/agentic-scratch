@@ -65,8 +65,10 @@ Available flags
 
 - `--dry-run` prints planned commands without executing them.
 - `--skip-npm`, `--skip-uv`, `--skip-browser`, `--skip-build`, and
-  `--skip-doctor` omit individual steps.
-- `--json` emits a structured JSON summary on stdout.
+  `--skip-doctor` omit individual steps. Use `--skip-uv` on a synchronized host.
+  Pair it with `--skip-doctor` for a partial Node-only setup without uv.
+- `--json` emits a structured JSON summary on stdout. Failed steps include
+  bounded, sanitized `stderrTail` and `stdoutTail` diagnostics.
 - `--root <dir>` targets another toolkit checkout path.
 
 ## Verifying the install (`doctor` and Python checks)
@@ -110,7 +112,7 @@ npm run python:catalog -- --check
 | `npm`                  | yes      | `npm` is runnable, all required workspace and root dependencies are installed, and installed versions match `package-lock.json`.                                                                                                                                             |
 | `uv-python`            | yes      | `uv` is runnable, local Python 3.14 is available without downloading, and `.venv` uses Python 3.14 with editable `scratch-agent` installed from `python/scratch_agent/`.                                                                                                     |
 | `build-stamp`          | yes      | `.tmp/authoritative-build-stamp.json` exists, parses under schema v1, and matches the live revision, sources, dist outputs, declarations, dependencies, and locks.                                                                                                           |
-| `playwright-browser`   | yes      | `playwright` resolves, its Chromium executable exists and is runnable, and all six browser IIFE bundles exist under `packages/runner/dist/`.                                                                                                                                 |
+| `playwright-browser`   | yes      | `playwright` resolves, its headless Chromium launches and closes, and all six browser IIFE bundles exist under `packages/runner/dist/`.                                                                                                                                      |
 | `turbowarp-extensions` | yes      | Loaded `TURBOWARP_EXTENSION_ALLOWLIST_V1` from `@scratch-agent/sb3` matches `packages/runner/vendor/turbowarp-extensions/SOURCES.json`, every vendored script file matches its pinned SHA-256 and byte length, and any listed upstream reference matches its pinned SHA-256. |
 | `fs-ext`               | no       | Pinned `fs-ext@2.1.1` native addon loads with `flockSync` on a lock-capable local macOS or Linux filesystem. When absent, writable authoring is unavailable while read-only inspection stays available.                                                                      |
 | `ffmpeg`               | no       | `ffmpeg -version` (or `FFMPEG_PATH`) reports an `ffmpeg version ...` banner.                                                                                                                                                                                                 |
@@ -125,7 +127,7 @@ the live checks.
 - `tsCompilerAndPacker` is true when Node 24, synced npm dependencies, and
   complete workspace `dist/` outputs are present.
 - `vmLane` requires `tsCompilerAndPacker` plus `@scratch/scratch-vm`.
-- `browserLane` requires `vmLane` plus runnable Playwright Chromium and browser
+- `browserLane` requires `vmLane` plus a successful headless Chromium launch and close and browser
   bundles.
 - `turbowarpExtensions` requires `browserLane` plus verified vendored extension
   hashes.
@@ -150,10 +152,16 @@ npm run doctor -- --stamp
 ```
 
 The stamp is written atomically to `.tmp/authoritative-build-stamp.json`
-(git-ignored and removed by `npm run clean`). It records four groups of state.
+(git-ignored and removed by `npm run clean`). For a custom `--stamp-path`, use
+an ignored output directory or a location outside the checkout. Tracked files
+and destinations that would invalidate their own stamp are refused.
+
+The stamp records four groups of state.
 
 - **Revision** records git `HEAD` commit and a deterministic `dirtyDigest` over
-  tracked diffs and non-ignored untracked files.
+  tracked diffs and non-ignored untracked files. Revision status distinguishes
+  `ok` and `non-git` from `error`. A Git inspection error prevents stamping
+  and verification.
 - **Build configuration and package sources** cover `tsconfig.base.json`,
   `tsconfig.json`, `tsconfig.scripts.json`, `scripts/build/build-browser.mjs`,
   every workspace `packages/*/package.json` and `tsconfig*.json`, all files
@@ -173,13 +181,13 @@ The stamp is written atomically to `.tmp/authoritative-build-stamp.json`
 Runtime-generated and machine-local paths are skipped so they never dirty or
 invalidate a stamp. Skipped paths include `.tmp/`, `runs/`, `review/`,
 `dev-docs/`, `.venv/`, `venv/`, `__pycache__/`, `*.egg-info/`, `*.tsbuildinfo`,
-`*.map`, `node_modules/`, Playwright report directories, `.eslintcache`,
+`*.pyc`, `*.pyo`, `node_modules/`, Playwright report directories, `.eslintcache`,
 `.DS_Store`, `*.log`, `AGENTS.md`, `CLAUDE.md`, `skills-lock.json`, `.agents/`,
 `.claude/`, and starter outputs under `examples/python-starter/`.
 
 Stamping has no dependence on optional files or host binaries. Missing `fs-ext`,
 `ffmpeg`, `flac`, Playwright Chromium, `pyproject.toml`, `uv.lock`, or
-`node_modules/.package-lock.json` never block `--stamp`. Stamping refuses only
+`node_modules/.package-lock.json` never block `--stamp`. Stamping also refuses
 when required dependencies, package `dist/` JS or declaration outputs, or
 required browser bundles are missing.
 
