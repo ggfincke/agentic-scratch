@@ -9,8 +9,25 @@ import JSZip from 'jszip'
 import type { Asset } from './unpack.js'
 import { normalizeAssetsByPath } from '../media/assets.js'
 
-// fixed epoch so identical inputs produce byte-identical archives
+// fixed epoch & default deflate level so identical inputs produce byte-identical archives
 const FIXED_DATE = new Date(0)
+const DEFAULT_COMPRESSION_LEVEL = 6
+
+export interface PackSb3Options
+{
+  // default timestamp for every entry unless overridden per kind (defaults to epoch 0)
+  date?: Date
+  // timestamp for project.json (defaults to date ?? epoch 0)
+  projectJsonDate?: Date
+  // timestamp for asset entries (defaults to date ?? epoch 0)
+  assetDate?: Date
+  // default deflate level 0..9 unless overridden per kind (defaults to 6)
+  compressionLevel?: number
+  // deflate level 0..9 for project.json (defaults to compressionLevel ?? 6)
+  projectJsonCompressionLevel?: number
+  // deflate level 0..9 for asset entries (defaults to compressionLevel ?? 6)
+  assetCompressionLevel?: number
+}
 
 // jszip's carrier for an entry it already compressed: generateAsync copies its bytes, crc & sizes into the archive as
 // they are instead of deflating again when its compression is the archive's (lib/zipObject.js _compressWorker); jszip
@@ -34,16 +51,40 @@ interface DeflatedEntry
   data: Uint8Array
 }
 
-// * jszip deflates each entry w/ a fresh pako stream fed fixed-size chunks under the fixed options below, so its
-// bytes, crc & sizes depend only on the payload; a payload packed before reuses the exact entry jszip wrote, keyed by
-// sha-256, least recently used dropped past a budget of several times the largest archive a build packs
+// * jszip deflates each entry w/ a fresh pako stream fed fixed-size chunks under its deflate level, so its bytes, crc
+// & sizes depend only on the payload & level; a payload packed before at that level reuses the exact entry jszip wrote,
+// least recently used dropped past a budget of several times the largest archive a build packs
 const DEFLATED_ENTRY_BUDGET_BYTES = 512 * 1024 * 1024
 const deflatedEntries = new Map<string, DeflatedEntry>()
 let deflatedEntryBytes = 0
 
-function payloadKey(bytes: Uint8Array): string
+function payloadKey(bytes: Uint8Array, level: number): string
 {
-  return createHash('sha256').update(bytes).digest('hex')
+  return `${level}:${createHash('sha256').update(bytes).digest('hex')}`
+}
+
+function resolveDate(
+  value: Date | undefined,
+  fallback: Date,
+  name: string
+): Date
+{
+  if (value === undefined) return fallback
+  if (!(value instanceof Date) || Number.isNaN(value.getTime()))
+    throw new RangeError(`${name} must be a valid Date`)
+  return value
+}
+
+function resolveCompressionLevel(
+  value: number | undefined,
+  fallback: number,
+  name: string
+): number
+{
+  if (value === undefined) return fallback
+  if (!Number.isInteger(value) || value < 0 || value > 9)
+    throw new RangeError(`${name} must be an integer between 0 and 9`)
+  return value
 }
 
 function remember(key: string, entry: DeflatedEntry): void
@@ -123,7 +164,11 @@ function withZip64End(archive: Uint8Array): Uint8Array
   const centralBytes = view.getUint32(end + 12, true)
   const centralOffset = view.getUint32(end + 16, true)
   let count = 0
-  for (let offset = centralOffset; offset < centralOffset + centralBytes; count++)
+  for (
+    let offset = centralOffset;
+    offset < centralOffset + centralBytes;
+    count++
+  )
   {
     if (view.getUint32(offset, true) !== 0x02014b50)
       throw new Error('jszip wrote an unexpected central directory')
@@ -161,11 +206,45 @@ function withZip64End(archive: Uint8Array): Uint8Array
 
 export async function packSb3(
   projectJsonText: string,
-  assets: Asset[]
+  assets: Asset[],
+  options: PackSb3Options = {}
 ): Promise<Uint8Array>
 {
+  const defaultDate = resolveDate(options.date, FIXED_DATE, 'date')
+  const projectJsonDate = resolveDate(
+    options.projectJsonDate,
+    defaultDate,
+    'projectJsonDate'
+  )
+  const assetDate = resolveDate(options.assetDate, defaultDate, 'assetDate')
+  const defaultLevel = resolveCompressionLevel(
+    options.compressionLevel,
+    DEFAULT_COMPRESSION_LEVEL,
+    'compressionLevel'
+  )
+  const projectJsonLevel = resolveCompressionLevel(
+    options.projectJsonCompressionLevel,
+    defaultLevel,
+    'projectJsonCompressionLevel'
+  )
+  const assetLevel = resolveCompressionLevel(
+    options.assetCompressionLevel,
+    defaultLevel,
+    'assetCompressionLevel'
+  )
+
   const zip = new JSZip()
-  zip.file('project.json', projectJsonText, { date: FIXED_DATE })
+  zip.file(
+    'project.json',
+    projectJsonText,
+    projectJsonLevel === assetLevel
+      ? { date: projectJsonDate }
+      : {
+          date: projectJsonDate,
+          compression: 'DEFLATE',
+          compressionOptions: { level: projectJsonLevel },
+        }
+  )
 
   // shared payload references dedupe only when their exact bytes agree
   const fresh = new Map<string, { key: string; bytes: Uint8Array }>()
@@ -175,7 +254,7 @@ export async function packSb3(
     // that isn't a byte array
     const key =
       asset.bytes instanceof Uint8Array && asset.bytes.byteLength > 0
-        ? payloadKey(asset.bytes)
+        ? payloadKey(asset.bytes, assetLevel)
         : undefined
     const known = key === undefined ? undefined : deflatedEntries.get(key)
     if (known)
@@ -190,17 +269,17 @@ export async function packSb3(
         known.data
       )
       // jszip's typings leave out the internal carrier its file() accepts
-      zip.file(asset.path, compressed as Uint8Array, { date: FIXED_DATE })
+      zip.file(asset.path, compressed as Uint8Array, { date: assetDate })
       continue
     }
     if (key !== undefined) fresh.set(asset.path, { key, bytes: asset.bytes })
-    zip.file(asset.path, asset.bytes, { date: FIXED_DATE })
+    zip.file(asset.path, asset.bytes, { date: assetDate })
   }
 
   const archive = await zip.generateAsync({
     type: 'uint8array',
     compression: 'DEFLATE',
-    compressionOptions: { level: 6 },
+    compressionOptions: { level: assetLevel },
   })
   if (fresh.size > 0)
   {
@@ -211,7 +290,7 @@ export async function packSb3(
       if (
         payload !== undefined &&
         entry.uncompressedSize === payload.bytes.byteLength &&
-        payloadKey(payload.bytes) === payload.key
+        payloadKey(payload.bytes, assetLevel) === payload.key
       )
         remember(payload.key, entry)
     }
