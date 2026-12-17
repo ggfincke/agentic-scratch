@@ -1,7 +1,11 @@
 // packages/eval/src/edit-evaluation/edit-scenario-lowering.ts
 // lower a trusted semantic scenario policy onto one exact artifact's runtime lineage
 
-import { unpackSb3 } from '@scratch-agent/sb3'
+import {
+  resourceProfileV1,
+  unpackSb3,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 import type {
   BroadcastDeclarationContractRefV1,
   EditScenarioPolicyV1,
@@ -185,7 +189,34 @@ function targetsOf(projectJsonText: string): readonly SerializedTarget[]
 
 function blockIdsOf(target: SerializedTarget): readonly string[]
 {
-  return Object.keys(target.blocks ?? {})
+  // scratch-vm drops prototype argument children at deserialize time. the
+  // editor recreates them, so only the body reporters can witness a target
+  const blocks = target.blocks ?? {}
+  const recreated = new Set<string>()
+  for (const [id, value] of Object.entries(blocks))
+  {
+    if (!value || typeof value !== 'object') continue
+    const prototype = value as SerializedBlock & {
+      inputs?: Record<string, unknown>
+    }
+    if (prototype.opcode !== 'procedures_prototype') continue
+    for (const slot of Object.values(prototype.inputs ?? {}))
+    {
+      if (!Array.isArray(slot)) continue
+      for (const child of slot.slice(1))
+      {
+        if (typeof child !== 'string' || !Object.hasOwn(blocks, child)) continue
+        const reporter = blocks[child] as SerializedBlock & { parent?: string }
+        if (
+          reporter?.parent === id &&
+          (reporter.opcode === 'argument_reporter_string_number' ||
+            reporter.opcode === 'argument_reporter_boolean')
+        )
+          recreated.add(child)
+      }
+    }
+  }
+  return Object.keys(blocks).filter((id) => !recreated.has(id))
 }
 
 function mediaOf(
@@ -292,13 +323,17 @@ function broadcastReceiverGroups(
 }
 
 // derive the exact-byte runtime lineage manifest & the broadcast declaration
-// table for one artifact; both are inputs to every lowering against those bytes
+// table for one artifact; both are inputs to every lowering against those bytes.
+// the host profile bounds the archive read & absent is standard
 export async function bindEditRuntimeArtifactV1(
   sb3: Uint8Array,
-  assignment: EditRuntimeLineageAssignmentV1
+  assignment: EditRuntimeLineageAssignmentV1,
+  resourceProfile?: ResourceProfileNameV1
 ): Promise<EditRuntimeArtifactBindingV1>
 {
-  const { projectJsonText } = await unpackSb3(sb3)
+  const { projectJsonText } = await unpackSb3(sb3, {
+    limits: resourceProfileV1(resourceProfile).archiveDefaults,
+  })
   const targets = targetsOf(projectJsonText)
   if (targets.length !== assignment.targetLineagesBySerializedIndex.length)
     throw new Error(

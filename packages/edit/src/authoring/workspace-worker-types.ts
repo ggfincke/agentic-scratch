@@ -4,6 +4,7 @@
 import type {
   WorkspaceAssetV2,
   WorkspaceCompilationInputV2,
+  WorkspaceResourceProfileInputV2,
   WorkspaceCompilationResultV2,
   WorkspacePreparedAssetV2,
 } from '@scratch-agent/ir/authoring'
@@ -42,14 +43,15 @@ export interface WorkspaceWorkerPreparedV1
 
 export type WorkspaceWorkerCompilationV1 = Pick<
   WorkspaceCompilationResultV2,
-  'plan' | 'candidateBytes' | 'diff'
+  'plan' | 'candidateBytes' | 'diff' | 'editor'
 >
 
 export type WorkspaceWorkerRequestV1 =
   | { readonly kind: 'prepare'; readonly input: WorkspaceWorkerPreparationV1 }
   | {
       readonly kind: 'compile'
-      readonly input: WorkspaceCompilationInputV2
+      readonly input: WorkspaceCompilationInputV2 &
+        WorkspaceResourceProfileInputV2
       readonly archiveLimits: Sb3Limits
       readonly editLimits: EditAdmissionLimits
     }

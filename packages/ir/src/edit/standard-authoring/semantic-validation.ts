@@ -190,14 +190,10 @@ function tree(
     issue(state, 'tree-shape', path, 'node must be a semantic block tree')
     return
   }
-  if (depth > 64 || state.count >= 4096)
+  // depth bounds the recursion; a tree's block count has no ceiling
+  if (depth > 64)
   {
-    issue(
-      state,
-      'tree-budget',
-      path,
-      'semantic tree exceeds depth or block budget'
-    )
+    issue(state, 'tree-budget', path, 'semantic tree exceeds depth budget')
     return
   }
   if (state.active.has(node))
@@ -527,6 +523,9 @@ function tree(
   state.active.delete(node)
 }
 
+// the one statement-sequence ceiling; workspace source checks & lowering both apply it
+export const MAX_STATEMENT_SEQUENCE_BLOCKS_V2 = 256
+
 function sequence(
   state: ValidationState,
   nodes: SemanticStatementSequenceV1,
@@ -543,15 +542,20 @@ function sequence(
     issue(state, 'sequence-shape', path, 'sequence requires a blocks array')
     return
   }
-  if (nodes.blocks.length === 0 || nodes.blocks.length > 256)
+  if (
+    nodes.blocks.length === 0 ||
+    nodes.blocks.length > MAX_STATEMENT_SEQUENCE_BLOCKS_V2
+  )
     issue(
       state,
       'sequence-budget',
       path,
-      'statement sequence requires between 1 and 256 blocks'
+      `statement sequence requires between 1 and ${MAX_STATEMENT_SEQUENCE_BLOCKS_V2} blocks`
     )
-  for (const [i, node] of nodes.blocks.slice(0, 256).entries())
-  {
+  for (const [i, node] of nodes.blocks
+    .slice(0, MAX_STATEMENT_SEQUENCE_BLOCKS_V2)
+    .entries())
+    {
     tree(state, node, `${path}/blocks/${i}`, depth, 'statement')
     if (
       i === nodes.blocks.length - 1 ||

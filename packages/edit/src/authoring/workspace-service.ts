@@ -45,19 +45,19 @@ import {
   type WorkspaceRuntimeTargetV2,
   type WorkspaceSourceFileV2,
   type WorkspaceCompilationInputV2,
+  type WorkspaceResourceProfileInputV2,
 } from '@scratch-agent/ir/authoring'
 import { getStandardAuthoritySha256V2 } from '@scratch-agent/ir/edit'
 import {
   ASSET_PIPELINE_LIMITS_V2,
   AUDIO_PIPELINE_DEFAULT_LIMITS_V1,
-  DEFAULT_EDIT_ADMISSION_LIMITS,
-  DEFAULT_SB3_LIMITS,
-  HARD_EDIT_ADMISSION_LIMITS,
-  HARD_SB3_LIMITS,
   normalizeAudioV1,
+  RESOURCE_PROFILE_NAMES_V1,
+  RESOURCE_PROFILES_V1,
   type AssetPipelineLimitsV2,
   type AudioPipelineLimitsV1,
   type EditAdmissionLimits,
+  type ResourceProfileNameV1,
   type Sb3Limits,
 } from '@scratch-agent/sb3'
 
@@ -87,7 +87,7 @@ import {
   type AuthoringPublicationPreparationV2,
 } from './workspace-publication.js'
 import {
-  AUTHORING_WORKSPACE_LIMITS_V1,
+  authoringWorkspaceDefaultLimitsV1,
   HARD_AUTHORING_WORKSPACE_LIMITS_V1,
   AuthoringWorkspaceErrorV1,
   type AuthoringArtifactRefV1,
@@ -118,6 +118,8 @@ export {
 export interface AuthoringWorkspaceServiceOptionsV1
 {
   readonly permissions: AuthoringOperatorPermissionsV1
+  // host-only, never parsed from a file or request; its defaults & ceilings bound the archive & edit limits
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly evaluate?: (
     request: AuthoringCandidateEvaluationRequestV3
   ) => Promise<AuthoringCandidateEvaluationV3>
@@ -137,6 +139,8 @@ interface Permissions
   preprocessingLimits: AssetPipelineLimitsV2
   audioLimits: AudioPipelineLimitsV1
   ffmpeg: AuthoringOperatorPermissionsV1['ffmpeg'] | null
+  // * present only for an elevated profile, so standard permissions keep their identity
+  resourceProfile?: Exclude<ResourceProfileNameV1, 'standard'>
 }
 
 type PreparedAssetEvidence = WorkspacePreparedAssetV2 extends infer Asset
@@ -180,6 +184,7 @@ interface BuildRecord
   diff: AuthoringArtifactRefV1
   bootstrap: AuthoringArtifactRefV1
   developmentClips?: AuthoringArtifactRefV1
+  sourceMap?: AuthoringArtifactRefV1
 }
 
 interface EvaluationRecord
@@ -343,24 +348,32 @@ export async function createAuthoringWorkspaceServiceV1(
       'evidence root must be an absolute operator path'
     )
   const evidenceRoot = await authoringPotentialDirectoryV2(input.evidenceRoot)
+  const profileName = options.resourceProfile ?? 'standard'
+  if (!(RESOURCE_PROFILE_NAMES_V1 as readonly unknown[]).includes(profileName))
+    return fail(
+      'authoring.invalid_permissions',
+      `unknown resource profile ${String(profileName)}`
+    )
+  const profile = RESOURCE_PROFILES_V1[profileName]
+  const workspaceDefaults = authoringWorkspaceDefaultLimitsV1(profileName)
   const permissions: Permissions = {
     sourceRoots,
     evidenceRoot,
     outputRoots,
     limits: lowered(
-      AUTHORING_WORKSPACE_LIMITS_V1,
+      workspaceDefaults,
       input.limits,
       HARD_AUTHORING_WORKSPACE_LIMITS_V1
     ),
     archiveLimits: lowered(
-      DEFAULT_SB3_LIMITS,
+      profile.archiveDefaults,
       input.archiveLimits,
-      HARD_SB3_LIMITS
+      profile.archiveCeilings
     ),
     editLimits: lowered(
-      DEFAULT_EDIT_ADMISSION_LIMITS,
+      profile.editDefaults,
       input.editLimits,
-      HARD_EDIT_ADMISSION_LIMITS
+      profile.editCeilings
     ),
     preprocessingLimits: lowered(
       ASSET_PIPELINE_LIMITS_V2,
@@ -368,6 +381,7 @@ export async function createAuthoringWorkspaceServiceV1(
     ),
     audioLimits: lowered(AUDIO_PIPELINE_DEFAULT_LIMITS_V1, input.audioLimits),
     ffmpeg: input.ffmpeg === undefined ? null : structuredClone(input.ffmpeg),
+    ...(profileName === 'standard' ? {} : { resourceProfile: profileName }),
   }
   return new AuthoringWorkspaceServiceV1(
     permissions,
@@ -378,12 +392,17 @@ export async function createAuthoringWorkspaceServiceV1(
 
 // evaluation traces & their retained components charge the plan's resolved JSON
 // limits & its scalar slots, which every snapshot repeats
-function traceLimitsOf(plan: PlanRecord)
+function traceLimitsOf(
+  plan: PlanRecord,
+  resourceProfile?: ResourceProfileNameV1
+)
 {
   return {
+    ...(resourceProfile ? { resourceProfile } : {}),
     maxJsonNodes: plan.plan.limits.maximumJsonNodes,
     maxMembersPerContainer: plan.plan.limits.maximumMembersPerContainer,
     maxRuntimeScalarSlots: plan.plan.limits.maximumRuntimeScalarSlots,
+    maxListItemsPerList: plan.plan.limits.maximumListItemsPerList,
   }
 }
 
@@ -659,6 +678,11 @@ export class AuthoringWorkspaceServiceV1
       )
       const editAuthority = resolveEditSemanticAuthorityV1('standard-v2')
       assertAuthoringActiveV1(input.signal)
+      const sourceMap = await workspace.retention.retainJson(
+        `builds/${buildId}/source-map.json`,
+        compilation.editor
+      )
+      assertAuthoringActiveV1(input.signal)
       const developmentClips = await workspace.retention.retainJson(
         `builds/${buildId}/development-clips.json`,
         {
@@ -703,6 +727,7 @@ export class AuthoringWorkspaceServiceV1
         diff: record.diff,
         bootstrap,
         developmentClips,
+        sourceMap,
       }
       assertAuthoringActiveV1(input.signal)
       const artifact = await workspace.retention.retainJson(
@@ -720,6 +745,7 @@ export class AuthoringWorkspaceServiceV1
             candidate,
             bootstrap,
             developmentClips,
+            sourceMap,
           ]),
         },
         input.signal
@@ -733,6 +759,7 @@ export class AuthoringWorkspaceServiceV1
         diff: record.diff,
         bootstrap,
         developmentClips,
+        sourceMap,
         artifact,
       }
     })
@@ -935,13 +962,50 @@ export class AuthoringWorkspaceServiceV1
     })
   }
 
+  // check the same retained bytes even when an operator keeps an identical existing file
+  async verifyExport(input: {
+    workspaceId: string
+    buildId: string
+    signal?: AbortSignal
+  })
+  {
+    const workspace = await this.#workspace(input.workspaceId)
+    if (workspace.state.closed)
+      return fail('authoring.workspace_closed', 'workspace is closed')
+    if (
+      'pendingPublication' in workspace.state &&
+      workspace.state.pendingPublication !== null
+    )
+      return fail(
+        'authoring.publication_recovery_required',
+        'reconcile the pending publication first'
+      )
+    const { build, plan } = await this.#publicationInputs(
+      workspace,
+      input.buildId,
+      undefined,
+      input.signal
+    )
+    await this.#guardPlan(plan, true, input.signal)
+    return { buildId: build.buildId, candidateSha256: build.candidate.sha256 }
+  }
+
   async export(input: {
     workspaceId: string
     buildId: string
     destinationPath: string
+    expectedCandidateSha256?: string
     signal?: AbortSignal
   }): Promise<AuthoringPublicationOutcomeV1>
   {
+    if (
+      input.expectedCandidateSha256 !== undefined &&
+      !/^[0-9a-f]{64}$/u.test(input.expectedCandidateSha256)
+    )
+      return fail(
+        'authoring.invalid_identity',
+        'expectedCandidateSha256 must be a 64-character lowercase hex digest'
+      )
     return this.#mutate(
       input.workspaceId,
       input.signal,
@@ -962,11 +1026,21 @@ export class AuthoringWorkspaceServiceV1
               entry.status !== 'aborted'
           )
         if (retry)
+        {
+          if (
+            input.expectedCandidateSha256 !== undefined &&
+            retry.candidateSha256 !== input.expectedCandidateSha256
+          )
+            return fail(
+              'authoring.candidate_mismatch',
+              'retained publication candidate SHA-256 differs from expectedCandidateSha256'
+            )
           return this.#recoverPublication(
             workspace,
             retry.exportId,
             input.signal
           )
+        }
         if (workspace.state.pendingPublication !== null)
           return fail(
             'authoring.publication_recovery_required',
@@ -988,6 +1062,14 @@ export class AuthoringWorkspaceServiceV1
             input.buildId,
             undefined,
             input.signal
+          )
+        if (
+          input.expectedCandidateSha256 !== undefined &&
+          build.candidate.sha256 !== input.expectedCandidateSha256
+        )
+          return fail(
+            'authoring.candidate_mismatch',
+            'retained build candidate SHA-256 differs from expectedCandidateSha256'
           )
         await this.#guardPlan(plan, true, input.signal)
         const destination = await authoringResolvePublicationV2(
@@ -1473,7 +1555,7 @@ export class AuthoringWorkspaceServiceV1
         usedComponents.add(index)
         return workspace.retention.read(componentArtifacts[index]!)
       },
-      traceLimitsOf(plan)
+      traceLimitsOf(plan, this.permissions.resourceProfile)
     )) as AuthoringCandidateEvaluation
     if (usedComponents.size !== componentArtifacts.length)
       throw new Error('authoring evaluation component membership differs')
@@ -2481,7 +2563,8 @@ export class AuthoringWorkspaceServiceV1
     const workspace = await this.#workspace(input.workspaceId)
     const discovered = await this.#discoverPublications(workspace)
     const collection = input.collection ?? 'status'
-    const limit = input.limit ?? 16
+    const limit =
+      input.limit ?? Math.min(16, this.permissions.limits.maxInspectionPageSize)
     if (
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
@@ -3293,7 +3376,7 @@ export class AuthoringWorkspaceServiceV1
         maxTotalAssetBytes: plan.plan.limits.maximumAssetBytes,
         maxAssetBytes: plan.plan.limits.maximumBytesPerAsset,
       },
-      editLimits: traceLimitsOf(plan),
+      editLimits: traceLimitsOf(plan, this.permissions.resourceProfile),
     }
   }
 
@@ -3411,6 +3494,8 @@ export class AuthoringWorkspaceServiceV1
         ...(target.scripts ?? []),
       ])
         await read(logic.path, 'json')
+    if (expanded.editorSourcePath !== undefined)
+      await read(expanded.editorSourcePath, 'json')
     for (const asset of expanded.assets ?? [])
       await read(asset.source.path, 'asset', asset.source.expectedSha256)
     assertAuthoringActiveV1(signal)
@@ -3424,13 +3509,17 @@ export class AuthoringWorkspaceServiceV1
     assertAuthoringActiveV1(signal)
     const metadataBytes = this.permissions.limits.maxSourceJsonBytes * 2
     const parent = workspaceWorkerBytesV1(input, metadataBytes)
+    const resourceProfile = this.permissions.resourceProfile
+    const compileInput: WorkspaceCompilationInputV2 &
+      WorkspaceResourceProfileInputV2 = {
+      ...input,
+      files: input.files.map(({ path, bytes }) => ({ path, bytes })),
+      ...(resourceProfile ? { resourceProfile } : {}),
+    }
     return this.#worker.run(
       {
         kind: 'compile',
-        input: {
-          ...input,
-          files: input.files.map(({ path, bytes }) => ({ path, bytes })),
-        },
+        input: compileInput,
         archiveLimits: this.permissions.archiveLimits,
         editLimits: this.permissions.editLimits,
       },

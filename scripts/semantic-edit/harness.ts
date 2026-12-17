@@ -35,7 +35,11 @@ import {
   projectReceiptFreeOutcomeSha256V1,
 } from '@scratch-agent/mcp'
 import { collectVersions, type RunVersions } from '@scratch-agent/runner'
-import { scanStrictJson } from '@scratch-agent/sb3'
+import {
+  resourceProfileV1,
+  type ResourceProfileNameV1,
+  scanStrictJson,
+} from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 
 import { pngChunk } from '../lib/png.js'
@@ -417,6 +421,7 @@ interface GenericSemanticEditWorkflowConfigV1
 
 export interface SemanticEditHostBootstrapDescriptorV1
 {
+  readonly resourceProfile?: ResourceProfileNameV1
   readonly schemaVersion: 1
   readonly kind: 'production-stdio-edit-host-v1'
   readonly principalSha256: string
@@ -921,8 +926,10 @@ export function parseSemanticEditHostBootstrapDescriptorV1(
     'evidenceSummaryRelativePath',
     'predecessorManifestRelativePath',
     ...(input.operatorFixture === undefined ? [] : ['operatorFixture']),
+    ...(input.resourceProfile === undefined ? [] : ['resourceProfile']),
   ]
   exactKeys(input, descriptorKeys, 'edit host bootstrap descriptor')
+  resourceProfileV1(input.resourceProfile as ResourceProfileNameV1 | undefined)
   const behavior = record(input.behaviorContract, 'behavior contract')
   const media = record(input.mediaContract, 'media contract')
   const operatorFixture =

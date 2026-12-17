@@ -57,3 +57,11 @@ AGENTS.md
 
 # Local scratch / throwaway artifacts
 .tmp/
+
+# local editable python client & starter output
+/.venv/
+__pycache__/
+*.egg-info/
+!/examples/python-starter/
+examples/python-starter/*.sb3
+examples/python-starter/runs/

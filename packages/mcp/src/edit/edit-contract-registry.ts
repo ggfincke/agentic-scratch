@@ -14,7 +14,8 @@ import {
   PHASE_8_RESOURCE_POLICY_CATALOG,
   type EditLimitKeyV1,
 } from '@scratch-agent/edit'
-import { scanStrictJson } from '@scratch-agent/sb3'
+import { editResourceProfileV1 } from '@scratch-agent/eval'
+import { scanStrictJson, type ResourceProfileNameV1 } from '@scratch-agent/sb3'
 import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
 
 import { McpBoundaryError } from '../transport/errors.js'
@@ -200,15 +201,20 @@ function rowsV1(value: unknown): readonly RegistryRowV1[]
   )
 }
 
-function hostLimitsV1(
-  field: 'defaultValue' | 'hardMaximum'
+// an elevated host profile's phase 8 table raises the defaults & lifts any hard maximum below them
+export function editHostLimitsV1(
+  field: 'defaultValue' | 'hardMaximum',
+  resourceProfile: ResourceProfileNameV1 | undefined
 ): Readonly<Record<EditLimitKeyV1, number>>
 {
+  const policy = editResourceProfileV1(resourceProfile).resourcePolicy
   return Object.freeze(
     Object.fromEntries(
       Object.entries(PHASE_8_EDIT_LIMIT_AUTHORITY_V1).map(([key, value]) => [
         key,
-        value[field],
+        field === 'defaultValue'
+          ? policy[value.resourcePolicyKey]
+          : Math.max(value.hardMaximum, policy[value.resourcePolicyKey]),
       ])
     ) as Record<EditLimitKeyV1, number>
   )
@@ -218,6 +224,8 @@ export async function loadEditContractRegistryV1(input: {
   readonly privateRoot: string
   readonly manifestRelativePath: string
   readonly readPort: EditPrivateReadPortV1
+  // host-only, from the pinned host config; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<LoadedEditContractRegistryV1>
 {
   const manifest = await input.readPort.read(
@@ -254,8 +262,9 @@ export async function loadEditContractRegistryV1(input: {
     },
   ]
   const registry = new EditChangeContractRegistryV1({
-    hostDefaultLimits: hostLimitsV1('defaultValue'),
-    hostHardLimits: hostLimitsV1('hardMaximum'),
+    hostDefaultLimits: editHostLimitsV1('defaultValue', input.resourceProfile),
+    hostHardLimits: editHostLimitsV1('hardMaximum', input.resourceProfile),
+    resourceProfile: input.resourceProfile,
   })
   const registrations: LoadedEditContractRegistryV1['registrations'][number][] =
     []

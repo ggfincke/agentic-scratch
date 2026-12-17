@@ -75,9 +75,11 @@ export interface SpikeApi
   readState(label: string, tick: number): VmStateSnapshot
   // opt-in projection; begin installs one permanently poisonable cell
   // budget, then every scalar is tagged in-page before browser serialization
+  // caps clamp to the host ceiling, or to the standard one when it is absent
   beginRuntimeObservation(
     caps: RuntimeObservationCapsV1,
-    carriedAttemptTraceBytes?: number
+    carriedAttemptTraceBytes?: number,
+    ceiling?: RuntimeObservationCapsV1
   ): void
   readRuntimeObservation(
     label: string,

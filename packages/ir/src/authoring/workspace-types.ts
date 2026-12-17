@@ -1,6 +1,7 @@
 // packages/ir/src/authoring/workspace-types.ts
 // describe logical workspace sources & immutable whole-project build evidence
 
+import type { WorkspaceSourceMapV2 } from './workspace-editor-map.js'
 import type {
   AudioDecoderIdentityV1,
   AudioNormalizationSettingsV1,
@@ -212,6 +213,8 @@ export interface ScratchWorkspaceManifestV2
   readonly extensionStorage?: Readonly<
     Record<string, Readonly<Record<string, WorkspaceScalarV2>>>
   >
+  // the workspace-editor sidecar (workspace-editor.ts): turbowarp settings & notes, read into the source closure
+  readonly editorSourcePath?: string
   readonly scenarios?: readonly {
     readonly id: string
     readonly scenario: unknown
@@ -352,4 +355,5 @@ export interface WorkspaceCompilationResultV2
   readonly candidate: ProjectIR
   readonly candidateBytes: Uint8Array
   readonly diff: ProjectDelta
+  readonly editor: WorkspaceSourceMapV2
 }

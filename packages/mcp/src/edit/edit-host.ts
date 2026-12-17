@@ -2583,8 +2583,65 @@ export class DirectEditToolHostV1 implements EditToolHostV1
           this.#responseProjectionAuthorityV1()
         )
       }
+      // a prepared evaluation can require recovery before it has a terminal
+      // outcome. identify the pending request from its durable report without
+      // writing a terminal receipt or settling the reservation
+      if (
+        tool === 'edit_evaluate' &&
+        code === 'edit.recovery_required' &&
+        session.state === 'recovery-required'
+      )
+      {
+        const attempt = session.lookupIdempotentOutcomeV1({
+          toolName: tool,
+          requestId: requested.requestId,
+          principalSha256: invocation.principalSha256,
+          transportRequest: request,
+        })
+        if (attempt?.classification === 'pending' && attempt.preHead !== null)
+        {
+          const { latestReport, eventHead } = session.retainedStatusFactsV1()
+          if (
+            latestReport.state === 'recovery-required' &&
+            latestReport.attemptCount === attempt.attemptSequence + 1 &&
+            latestReport.eventHeadSha256 === eventHead.eventSha256
+          )
+          {
+            const event = eventHead.projection
+            return projectRetainedStatefulEditOutcomeV1(
+              {
+                toolName: tool,
+                request,
+                disposition: 'refused',
+                result: {
+                  code,
+                  safeMessage: safeMessage.slice(0, 4096),
+                  context,
+                },
+                sessionId: session.sessionId,
+                attemptId: attempt.attemptId,
+                preHead: attempt.preHead,
+                postHead: session.head,
+                budget: latestReport.budget,
+                events:
+                  event.invocationCorrelation.invocationSha256 ===
+                  invocation.invocationSha256
+                    ? [
+                        {
+                          eventSha256: eventHead.eventSha256,
+                          sequence: event.sequence,
+                        },
+                      ]
+                    : [],
+                evidenceIds: [latestReport.reportArtifactSha256],
+              },
+              this.#responseProjectionAuthorityV1()
+            )
+          }
+        }
+      }
     }
-    return {
+    const refusal = {
       schemaVersion: 1,
       ok: false,
       tool,
@@ -2592,6 +2649,33 @@ export class DirectEditToolHostV1 implements EditToolHostV1
         ? { requestId: requested.requestId }
         : {}),
       error: { code, safeMessage, context },
+    }
+    try
+    {
+      assertEditToolReceiptFreeResponseV1(
+        tool,
+        refusal,
+        this.semanticAuthorityId
+      )
+      return refusal
+    }
+    catch (error)
+    {
+      if (!(error instanceof McpBoundaryError)) throw error
+    }
+    // a stateful refusal without retained identity has no valid envelope, so it
+    // answers as a typed invariant naming the original refusal, never a made-up identity
+    return {
+      ...refusal,
+      error: {
+        code: 'edit.internal_invariant',
+        safeMessage:
+          `${code} has no retained refusal identity: ${safeMessage}`.slice(
+            0,
+            4096
+          ),
+        context: Object.freeze({}),
+      },
     }
   }
 

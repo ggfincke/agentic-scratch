@@ -56,6 +56,7 @@ interface EncodeState
   limits: CanonicalJsonLimits
   nodes: number
   ancestors: Set<object>
+  write: (part: string) => void
 }
 
 function hex4(value: number): string
@@ -136,12 +137,30 @@ function assertContainer(
   state.ancestors.add(value)
 }
 
+// whether an array's own names are only its indices & length; an ordinary array lists exactly those in order, so only
+// another listing builds the expected set
+function onlyIndexNames(value: unknown[], names: readonly string[]): boolean
+{
+  if (names.length === value.length + 1 && names[value.length] === 'length')
+  {
+    let ordered = true
+    for (let index = 0; ordered && index < value.length; index += 1)
+      ordered = names[index] === String(index)
+    if (ordered) return true
+  }
+  const expectedNames = new Set([
+    'length',
+    ...Array.from({ length: value.length }, (_, index) => String(index)),
+  ])
+  return names.every((name) => expectedNames.has(name))
+}
+
 function encodeArray(
   value: unknown[],
   path: string,
   depth: number,
   state: EncodeState
-): string
+): void
 {
   if (Object.getPrototypeOf(value) !== Array.prototype)
   {
@@ -149,11 +168,7 @@ function encodeArray(
   }
   assertContainer(value, path, depth, state)
   const names = Object.getOwnPropertyNames(value)
-  const expectedNames = new Set([
-    'length',
-    ...Array.from({ length: value.length }, (_, index) => String(index)),
-  ])
-  if (names.some((name) => !expectedNames.has(name)))
+  if (!onlyIndexNames(value, names))
   {
     state.ancestors.delete(value)
     throw new CanonicalJsonError('non-json', path)
@@ -168,7 +183,7 @@ function encodeArray(
     state.ancestors.delete(value)
     throw new CanonicalJsonError('members', path)
   }
-  const entries: string[] = []
+  state.write('[')
   for (let index = 0; index < value.length; index += 1)
   {
     if (!Object.hasOwn(value, index))
@@ -182,10 +197,11 @@ function encodeArray(
       state.ancestors.delete(value)
       throw new CanonicalJsonError('accessor', `${path}/${index}`)
     }
-    entries.push(encode(descriptor.value, `${path}/${index}`, depth + 1, state))
+    if (index > 0) state.write(',')
+    encode(descriptor.value, `${path}/${index}`, depth + 1, state)
   }
   state.ancestors.delete(value)
-  return `[${entries.join(',')}]`
+  state.write(']')
 }
 
 function encodeObject(
@@ -193,7 +209,7 @@ function encodeObject(
   path: string,
   depth: number,
   state: EncodeState
-): string
+): void
 {
   const prototype = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null)
@@ -212,7 +228,8 @@ function encodeObject(
     state.ancestors.delete(value)
     throw new CanonicalJsonError('members', path)
   }
-  const entries: string[] = []
+  state.write('{')
+  let first = true
   for (const key of keys)
   {
     const descriptor = Object.getOwnPropertyDescriptor(value, key)
@@ -222,16 +239,14 @@ function encodeObject(
       throw new CanonicalJsonError('accessor', `${path}/${key}`)
     }
     const encodedKey = escapeString(key, `${path}/<key>`, state)
-    const encodedValue = encode(
-      descriptor.value,
-      `${path}/${key}`,
-      depth + 1,
-      state
-    )
-    entries.push(`${encodedKey}:${encodedValue}`)
+    if (!first) state.write(',')
+    first = false
+    state.write(encodedKey)
+    state.write(':')
+    encode(descriptor.value, `${path}/${key}`, depth + 1, state)
   }
   state.ancestors.delete(value)
-  return `{${entries.join(',')}}`
+  state.write('}')
 }
 
 function encode(
@@ -239,26 +254,30 @@ function encode(
   path: string,
   depth: number,
   state: EncodeState
-): string
+): void
 {
   state.nodes += 1
   if (state.nodes > state.limits.maxNodes)
   {
     throw new CanonicalJsonError('nodes', path)
   }
-  if (value === null) return 'null'
-  if (typeof value === 'boolean') return value ? 'true' : 'false'
-  if (typeof value === 'number') return encodeNumber(value, path)
-  if (typeof value === 'string') return escapeString(value, path, state)
+  if (value === null) return state.write('null')
+  if (typeof value === 'boolean') return state.write(value ? 'true' : 'false')
+  if (typeof value === 'number') return state.write(encodeNumber(value, path))
+  if (typeof value === 'string')
+    return state.write(escapeString(value, path, state))
   if (Array.isArray(value)) return encodeArray(value, path, depth, state)
   if (typeof value === 'object') return encodeObject(value, path, depth, state)
   throw new CanonicalJsonError('non-json', path)
 }
 
-export function canonicalJsonV1(
+// emit whole tokens so two UTF-8 writes can never split a surrogate pair
+// * consumers must discard partial output when validation throws
+export function writeCanonicalJsonV1(
   value: unknown,
+  write: (chunk: string) => void,
   limits: CanonicalJsonLimits = DEFAULT_CANONICAL_JSON_LIMITS
-): string
+): void
 {
   if (
     !Number.isSafeInteger(limits.maxDepth) ||
@@ -270,11 +289,32 @@ export function canonicalJsonV1(
   {
     throw new Error('CanonicalJsonV1 limits must be positive safe integers')
   }
-  return encode(value, '$', 0, {
+  let buffer = ''
+  encode(value, '$', 0, {
     limits,
     nodes: 0,
     ancestors: new Set(),
+    write(part)
+    {
+      buffer += part
+      if (buffer.length >= 64 * 1024)
+      {
+        write(buffer)
+        buffer = ''
+      }
+    },
   })
+  if (buffer) write(buffer)
+}
+
+export function canonicalJsonV1(
+  value: unknown,
+  limits: CanonicalJsonLimits = DEFAULT_CANONICAL_JSON_LIMITS
+): string
+{
+  const chunks: string[] = []
+  writeCanonicalJsonV1(value, (chunk) => chunks.push(chunk), limits)
+  return chunks.join('')
 }
 
 export function canonicalJsonBytesV1(value: unknown): Uint8Array
@@ -282,9 +322,12 @@ export function canonicalJsonBytesV1(value: unknown): Uint8Array
   return new TextEncoder().encode(canonicalJsonV1(value))
 }
 
+// a caller hashing an admitted project's content passes that project's bounds;
+// they decide refusal only, never the bytes
 export function semanticHashPreimageV1(
   domain: string,
-  value: unknown
+  value: unknown,
+  limits: CanonicalJsonLimits = DEFAULT_CANONICAL_JSON_LIMITS
 ): Uint8Array
 {
   if (!/^[a-z][a-z0-9-]{0,63}$/.test(domain))
@@ -292,7 +335,7 @@ export function semanticHashPreimageV1(
     throw new Error('invalid Phase 8 semantic hash domain')
   }
   const prefix = new TextEncoder().encode(`scratch-agent:${domain}:v1\0`)
-  const canonical = canonicalJsonBytesV1(value)
+  const canonical = new TextEncoder().encode(canonicalJsonV1(value, limits))
   const output = new Uint8Array(prefix.byteLength + canonical.byteLength)
   output.set(prefix, 0)
   output.set(canonical, prefix.byteLength)

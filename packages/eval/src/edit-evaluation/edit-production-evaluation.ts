@@ -1,6 +1,7 @@
 // packages/eval/src/edit-evaluation/edit-production-evaluation.ts
 // execute the exact-byte deterministic evaluation matrix
 
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,15 +20,20 @@ import {
   scenarioPolicyValueSemanticSha256V1,
   semanticHashV1,
 } from '@scratch-agent/ir/edit'
-import { canonicalJsonBytesV1 } from '@scratch-agent/sb3/canonical-json'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
+import {
+  CanonicalJsonError,
+  DEFAULT_CANONICAL_JSON_LIMITS,
+  writeCanonicalJsonV1,
+} from '@scratch-agent/sb3/canonical-json'
 import {
   decodeRuntimePngRgbaV1,
   hashObservationPlan,
-  MAX_RUNTIME_OBSERVATION_CAPS,
   RUN_ISSUE_CODES,
   runIdentityBoundBrowserScenario,
   runIdentityBoundScenario,
   validateObservationPlan,
+  validateRuntimeObservationCeilingV1,
   type BrowserTrace,
   type IdentityBoundActionRecordV1,
   type IdentityBoundDriveResultV1,
@@ -57,9 +63,11 @@ import {
   type EditEvaluationRevisionBindingV1,
 } from './edit-evaluation-evidence.js'
 import {
+  editResourceProfileV1,
   reserveEditEvaluationMatrixV1,
   type EditEvaluationLaneV1,
   type EditEvaluationMatrixCellV1,
+  type EditEvaluationMatrixReservationV1,
 } from './edit-evaluation-matrix.js'
 import type {
   EditCandidateObservationV1,
@@ -483,18 +491,18 @@ function scenariosFromPolicies(
   )
 }
 
-function validateObservationCaps(caps: RuntimeObservationCapsV1): void
+// policy caps stay within the host ceiling, which a request or retained policy never sets
+function validateObservationCaps(
+  caps: RuntimeObservationCapsV1,
+  ceiling: RuntimeObservationCapsV1
+): void
 {
   for (const key of Object.keys(
-    MAX_RUNTIME_OBSERVATION_CAPS
+    ceiling
   ) as (keyof RuntimeObservationCapsV1)[])
   {
     const value = caps[key]
-    if (
-      !Number.isSafeInteger(value) ||
-      value < 1 ||
-      value > MAX_RUNTIME_OBSERVATION_CAPS[key]
-    )
+    if (!Number.isSafeInteger(value) || value < 1 || value > ceiling[key])
       fail(
         'runtime-policy-invalid',
         `runtime observation cap ${key} is outside the frozen safe range`
@@ -504,7 +512,8 @@ function validateObservationCaps(caps: RuntimeObservationCapsV1): void
 
 function runtimeCellPolicies(
   decoded: EditDecodedRuntimePolicyV1,
-  cells: readonly EditEvaluationMatrixCellV1[]
+  cells: readonly EditEvaluationMatrixCellV1[],
+  ceiling: RuntimeObservationCapsV1
 ): ReadonlyMap<string, EditDecodedRuntimeCellPolicyV1>
 {
   const result = new Map<string, EditDecodedRuntimeCellPolicyV1>()
@@ -536,7 +545,7 @@ function runtimeCellPolicies(
         'runtime-policy-invalid',
         `runtime policy ${policy.lane}/${policy.scenarioId} has an invalid observation plan`
       )
-    validateObservationCaps(policy.observationCaps)
+    validateObservationCaps(policy.observationCaps, ceiling)
     result.set(
       key,
       Object.freeze({
@@ -790,6 +799,24 @@ export interface EditProductionEvaluationOptionsV1
 {
   readonly decoder?: EditProductionPolicyDecoderV1
   readonly evidenceSink?: EditProductionEvidenceSinkV1
+  // host-only, from runtimeObservationCeilingV1 on resolved edit limits; absent keeps the standard ceiling
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // host-only profile for preflight admission, the matrix quota & (absent an explicit one) the ceiling
+  readonly resourceProfile?: ResourceProfileNameV1
+}
+
+// an explicit host ceiling wins, then the host profile's, & standard without either
+function hostObservationCeiling(input: {
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  readonly resourceProfile?: ResourceProfileNameV1
+}): RuntimeObservationCapsV1
+{
+  return validateRuntimeObservationCeilingV1(
+    input.observationCeiling ??
+      (input.resourceProfile === undefined
+        ? undefined
+        : editResourceProfileV1(input.resourceProfile).observationCeiling)
+  )
 }
 
 function boundedCellCaps(
@@ -883,6 +910,7 @@ async function executeCell(input: {
   readonly policy: EditDecodedRuntimeCellPolicyV1
   readonly matrixSha256: string
   readonly carriedAttemptTraceBytes: number
+  readonly observationCeiling: RuntimeObservationCapsV1
   readonly evidenceSink?: EditProductionEvidenceSinkV1
 }): Promise<ExecutedCellV1>
 {
@@ -894,6 +922,7 @@ async function executeCell(input: {
   const runtimeObservation = {
     caps: boundedCellCaps(input.policy, input.cell),
     carriedAttemptTraceBytes: input.carriedAttemptTraceBytes,
+    ceiling: input.observationCeiling,
   }
   let trace: VmTrace | BrowserTrace
   let drive: IdentityBoundDriveResultV1 | null
@@ -1046,6 +1075,108 @@ function evidenceEntry(input: {
   })
 }
 
+type EditEvidenceCanonicalLimitsV1 = typeof DEFAULT_CANONICAL_JSON_LIMITS
+
+type ReservedEditEvaluationMatrixV1 = Extract<
+  EditEvaluationMatrixReservationV1,
+  { readonly status: 'reserved' }
+>
+
+const CANONICAL_RESOURCE_LIMIT_CODES = new Set(['members', 'nodes'])
+
+// trace & preflight projections spell every admitted list, so the host profile &
+// reserved matrix bound them, not generic defaults; write & verify share this,
+// & it decides refusal only, never the canonical bytes
+function editEvidenceProjectionLimitsV1(
+  resourceProfile: ResourceProfileNameV1 | undefined,
+  reservation: ReservedEditEvaluationMatrixV1
+): EditEvidenceCanonicalLimitsV1
+{
+  const defaults = DEFAULT_CANONICAL_JSON_LIMITS
+  const profile = editResourceProfileV1(resourceProfile)
+  return Object.freeze({
+    ...defaults,
+    // a node costs at least one byte, so no retainable projection holds more
+    // nodes than the matrix reserves artifact bytes for
+    maxNodes: Math.max(
+      defaults.maxNodes,
+      reservation.reservedArtifactBytesTotal
+    ),
+    // lists, declaration maps, preflight diagnostics (one per indexed record at
+    // most) & observation records are the widest containers
+    maxMembers: Math.max(
+      defaults.maxMembers,
+      profile.editLimits.maxMembersPerContainer,
+      profile.editLimits.maxIndexedSemanticRecords,
+      profile.observationCeiling.listItemsPerList,
+      profile.observationCeiling.recordsPerCell
+    ),
+  })
+}
+
+// streams whole tokens, since a whole-project trace can outgrow one engine string;
+// ! callers discard partial output when this throws
+function writeEvidenceProjectionV1(
+  projection: unknown,
+  limits: EditEvidenceCanonicalLimitsV1,
+  write: (chunk: string) => void
+): void
+{
+  try
+  {
+    writeCanonicalJsonV1(projection, write, limits)
+  }
+  catch (error)
+  {
+    if (
+      error instanceof CanonicalJsonError &&
+      CANONICAL_RESOURCE_LIMIT_CODES.has(error.code)
+    )
+      fail(
+        'evidence-projection-budget-exceeded',
+        `retained evaluation evidence exceeds its canonical ${error.code} limit of ${
+          error.code === 'nodes' ? limits.maxNodes : limits.maxMembers
+        }`
+      )
+    throw error
+  }
+}
+
+function evidenceProjectionBytesV1(
+  projection: unknown,
+  limits: EditEvidenceCanonicalLimitsV1
+): Uint8Array
+{
+  const encoder = new TextEncoder()
+  const parts: Uint8Array[] = []
+  writeEvidenceProjectionV1(projection, limits, (chunk) =>
+    parts.push(encoder.encode(chunk))
+  )
+  if (parts.length === 1) return parts[0]!
+  const bytes = new Uint8Array(
+    parts.reduce((length, part) => length + part.byteLength, 0)
+  )
+  let offset = 0
+  for (const part of parts)
+  {
+    bytes.set(part, offset)
+    offset += part.byteLength
+  }
+  return bytes
+}
+
+function evidenceProjectionSha256V1(
+  projection: unknown,
+  limits: EditEvidenceCanonicalLimitsV1
+): string
+{
+  const digest = createHash('sha256')
+  writeEvidenceProjectionV1(projection, limits, (chunk) =>
+    digest.update(chunk, 'utf8')
+  )
+  return digest.digest('hex')
+}
+
 function projectionEvidence(input: {
   readonly revisionBinding: EditEvaluationRevisionBindingV1
   readonly evidenceKind: EvaluationEvidenceSemanticBindingV1['evidenceKind']
@@ -1057,6 +1188,7 @@ function projectionEvidence(input: {
   readonly requestSha256: string
   readonly resultSha256: string
   readonly projection: unknown
+  readonly limits: EditEvidenceCanonicalLimitsV1
   readonly side?: 'baseline' | 'candidate'
   readonly scenarioId?: string
 }): {
@@ -1064,7 +1196,7 @@ function projectionEvidence(input: {
   readonly payload: EditProductionEvidencePayloadV1
 }
 {
-  const bytes = canonicalJsonBytesV1(input.projection)
+  const bytes = evidenceProjectionBytesV1(input.projection, input.limits)
   const payloadSha256 = sha256(bytes)
   const evidence = evidenceEntry({
     revisionBinding: input.revisionBinding,
@@ -2134,6 +2266,10 @@ export async function rederiveEditProductionDeterministicV1(input: {
     readonly EditProductionReplayMediaV1[]
   >
   readonly externalRequests: readonly EditProductionExternalRequestV1[]
+  // the same host ceiling the evaluation ran under; absent keeps the standard one
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // the same host profile the evaluation ran under; absent keeps the standard one
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<EditProductionDeterministicRederivationV1>
 {
   const request = input.request
@@ -2148,6 +2284,7 @@ export async function rederiveEditProductionDeterministicV1(input: {
     })),
     artifactSides: ['baseline', 'candidate'],
     limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: input.resourceProfile,
   })
   if (
     reservation.status === 'refused' ||
@@ -2165,8 +2302,12 @@ export async function rederiveEditProductionDeterministicV1(input: {
       'retained deterministic authority has an incomplete matrix'
     )
   const [baselinePreflight, candidatePreflight] = await Promise.all([
-    inspectSemanticEditArtifact(request.baselineBytes),
-    inspectSemanticEditArtifact(request.candidateBytes),
+    inspectSemanticEditArtifact(request.baselineBytes, {
+      resourceProfile: input.resourceProfile,
+    }),
+    inspectSemanticEditArtifact(request.candidateBytes, {
+      resourceProfile: input.resourceProfile,
+    }),
   ])
   if (
     !sameValue(
@@ -2191,11 +2332,13 @@ export async function rederiveEditProductionDeterministicV1(input: {
       ;[baselineArtifact, candidateArtifact] = await Promise.all([
         bindEditRuntimeArtifactV1(
           request.baselineBytes,
-          request.baselineRuntime.assignment
+          request.baselineRuntime.assignment,
+          input.resourceProfile
         ),
         bindEditRuntimeArtifactV1(
           request.candidateBytes,
-          request.candidateRuntime.assignment
+          request.candidateRuntime.assignment,
+          input.resourceProfile
         ),
       ])
     }
@@ -2258,7 +2401,11 @@ export async function rederiveEditProductionDeterministicV1(input: {
     traces.set(key, projection)
   }
   if (input.authority.runtimePolicy.status === 'decoded')
-    runtimeCellPolicies(input.authority.runtimePolicy.value, reservation.cells)
+    runtimeCellPolicies(
+      input.authority.runtimePolicy.value,
+      reservation.cells,
+      hostObservationCeiling(input)
+    )
   if (
     input.authority.lensPolicies.length !==
       request.plan.plan.preservationLenses.length ||
@@ -2736,6 +2883,10 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
   readonly request: EditProductionEvaluationRequestV1
   readonly result: Omit<EditProductionEvaluationResultV1, 'evidencePayloads'>
   readonly evidencePayloads: readonly EditProductionEvidencePayloadV1[]
+  // the same host ceiling the evaluation ran under; absent keeps the standard one
+  readonly observationCeiling?: RuntimeObservationCapsV1
+  // the same host profile the evaluation ran under; absent keeps the standard one
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<void>
 {
   const { request, result } = input
@@ -2761,6 +2912,30 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
     changeContractSha256: request.changeContractSha256,
     evaluationPlanSha256: request.plan.evaluationPlanSha256,
   }
+  // * the reservation re-derives first because payload checks share its evidence limits
+  const reservation = reserveEditEvaluationMatrixV1({
+    laneRequirements: request.plan.plan.laneRequirements,
+    scenarios: scenariosFromPolicies(
+      request.plan.plan,
+      policyMap(request.policies)
+    ).map((entry) => ({
+      scenarioId: entry.policy.scenarioId,
+      applicability: entry.policy.applicability,
+      semanticPolicySha256: entry.semanticSha256,
+    })),
+    artifactSides: ['baseline', 'candidate'],
+    limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: input.resourceProfile,
+  })
+  if (reservation.status === 'refused')
+    fail(
+      'evaluation-matrix-evidence-invalid',
+      'evaluation result no longer reconstructs its matrix reservation'
+    )
+  const evidenceLimits = editEvidenceProjectionLimitsV1(
+    input.resourceProfile,
+    reservation
+  )
   const rawPayloads = new Map<string, EditProductionEvidencePayloadV1>()
   const structured: {
     index: EditProductionEvidenceArtifactIndexEntryV1
@@ -2841,11 +3016,20 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
         `structured evaluation payload ${index} is not JSON`
       )
     }
+    let canonicalSha256: string | null = null
+    try
+    {
+      canonicalSha256 = evidenceProjectionSha256V1(projection, evidenceLimits)
+    }
+    catch (error)
+    {
+      if (!(error instanceof CanonicalJsonError)) throw error
+    }
     if (
       projection === null ||
       typeof projection !== 'object' ||
       Array.isArray(projection) ||
-      sha256(canonicalJsonBytesV1(projection)) !== payload.payloadSha256
+      canonicalSha256 !== payload.payloadSha256
     )
       fail(
         'evaluation-evidence-payload-invalid',
@@ -3032,24 +3216,6 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
       'evaluation-evidence-bijection-invalid',
       'evaluation evidence omits raw media, matrix, or exact preflight authority'
     )
-  const reservation = reserveEditEvaluationMatrixV1({
-    laneRequirements: request.plan.plan.laneRequirements,
-    scenarios: scenariosFromPolicies(
-      request.plan.plan,
-      policyMap(request.policies)
-    ).map((entry) => ({
-      scenarioId: entry.policy.scenarioId,
-      applicability: entry.policy.applicability,
-      semanticPolicySha256: entry.semanticSha256,
-    })),
-    artifactSides: ['baseline', 'candidate'],
-    limitOverrides: { ...request.plan.resourceLimitOverrides },
-  })
-  if (reservation.status === 'refused')
-    fail(
-      'evaluation-matrix-evidence-invalid',
-      'evaluation result no longer reconstructs its matrix reservation'
-    )
   const externalRequests = deriveEditProductionExternalRequestsV1({
     evaluationId: request.evaluationId,
     plan: request.plan.plan,
@@ -3074,6 +3240,8 @@ export async function validateEditProductionEvaluationExecutionV1(input: {
     traceProjections: traces,
     mediaByCell,
     externalRequests,
+    observationCeiling: input.observationCeiling,
+    resourceProfile: input.resourceProfile,
   })
   const summaryFields = [
     'identity',
@@ -3106,6 +3274,7 @@ export async function evaluateEditProductionV1(
   options: EditProductionEvaluationOptionsV1 = {}
 ): Promise<EditProductionEvaluationResultV1>
 {
+  const observationCeiling = hostObservationCeiling(options)
   const revisionBinding: EditEvaluationRevisionBindingV1 = {
     revision: request.revision,
     historySha256: request.historySha256,
@@ -3142,6 +3311,7 @@ export async function evaluateEditProductionV1(
     })),
     artifactSides: ['baseline', 'candidate'],
     limitOverrides: { ...request.plan.resourceLimitOverrides },
+    resourceProfile: options.resourceProfile,
   })
   if (reservation.status === 'refused')
     fail(
@@ -3153,6 +3323,10 @@ export async function evaluateEditProductionV1(
       'matrix-reservation-mismatch',
       'the evaluator matrix differs from the pre-dispatch prepared reservation'
     )
+  const evidenceLimits = editEvidenceProjectionLimitsV1(
+    options.resourceProfile,
+    reservation
+  )
   const runtimeCells = reservation.cells.filter(
     (cell) =>
       cell.lane === 'officialHeadless' ||
@@ -3180,10 +3354,12 @@ export async function evaluateEditProductionV1(
       `the complete matrix reserves ${reservedEvidenceEntries} certificate evidence rows but the V1 limit is ${MAX_CERTIFICATE_EVIDENCE_ENTRIES_V1}`
     )
   const baselinePreflight = await inspectSemanticEditArtifact(
-    request.baselineBytes
+    request.baselineBytes,
+    { resourceProfile: options.resourceProfile }
   )
   const candidatePreflight = await inspectSemanticEditArtifact(
-    request.candidateBytes
+    request.candidateBytes,
+    { resourceProfile: options.resourceProfile }
   )
   const requestedSemanticSourceIdentity =
     request.semanticSourceIdentity ?? baselinePreflight.semanticSourceIdentity
@@ -3223,7 +3399,11 @@ export async function evaluateEditProductionV1(
   let cellPolicies: ReadonlyMap<string, EditDecodedRuntimeCellPolicyV1> =
     new Map()
   if (decoded !== null)
-    cellPolicies = runtimeCellPolicies(decoded, reservation.cells)
+    cellPolicies = runtimeCellPolicies(
+      decoded,
+      reservation.cells,
+      observationCeiling
+    )
   const preflightAvailable = baselinePreflight.ok && candidatePreflight.ok
   let baselineArtifact: EditRuntimeArtifactBindingV1 | null = null
   let candidateArtifact: EditRuntimeArtifactBindingV1 | null = null
@@ -3234,19 +3414,19 @@ export async function evaluateEditProductionV1(
       ;[baselineArtifact, candidateArtifact] = await Promise.all([
         bindEditRuntimeArtifactV1(
           request.baselineBytes,
-          request.baselineRuntime.assignment
+          request.baselineRuntime.assignment,
+          options.resourceProfile
         ),
         bindEditRuntimeArtifactV1(
           request.candidateBytes,
-          request.candidateRuntime.assignment
+          request.candidateRuntime.assignment,
+          options.resourceProfile
         ),
       ])
     }
     catch (error)
     {
-      limitations.push(
-        `runtime binding refused: ${unknownErrorMessage(error)}`
-      )
+      limitations.push(`runtime binding refused: ${unknownErrorMessage(error)}`)
     }
   }
   const lowered = new Map<string, LoweredSideV1>()
@@ -3345,6 +3525,7 @@ export async function evaluateEditProductionV1(
       policy,
       matrixSha256: reservation.matrixSha256,
       carriedAttemptTraceBytes,
+      observationCeiling,
       evidenceSink: options.evidenceSink,
     })
     outcomes.set(key, executed)
@@ -3432,6 +3613,7 @@ export async function evaluateEditProductionV1(
       requestSha256,
       resultSha256,
       projection,
+      limits: evidenceLimits,
       side,
     })
     evidence.push(retained.evidence)
@@ -3471,6 +3653,7 @@ export async function evaluateEditProductionV1(
       requestSha256: cell.requestSha256,
       resultSha256: cell.resultSha256,
       projection,
+      limits: evidenceLimits,
       side: cell.cell.side,
       scenarioId: cell.cell.scenarioId,
     })
@@ -3510,6 +3693,7 @@ export async function evaluateEditProductionV1(
         requestSha256: cell.requestSha256,
         resultSha256: cell.resultSha256,
         projection: mediaProjection,
+        limits: evidenceLimits,
         side: cell.cell.side,
         scenarioId: cell.cell.scenarioId,
       })
@@ -3633,6 +3817,7 @@ export async function evaluateEditProductionV1(
     requestSha256: matrixRequestSha256,
     resultSha256: matrixResultSha256,
     projection: matrixProjection,
+    limits: evidenceLimits,
   })
   evidence.unshift(retainedMatrix.evidence)
   evidencePayloads.unshift(retainedMatrix.payload)
@@ -3645,6 +3830,8 @@ export async function evaluateEditProductionV1(
     traceProjections: retainedTraceProjections,
     mediaByCell: replayMediaByCell,
     externalRequests,
+    observationCeiling,
+    resourceProfile: options.resourceProfile,
   })
   if (
     !sameValue(rederived.identity, runtimeIdentity(executedCells)) ||

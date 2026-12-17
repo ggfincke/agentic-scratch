@@ -574,6 +574,8 @@ export interface RuntimeObservationCellOptionsV1
 {
   readonly caps: RuntimeObservationCapsV1
   readonly carriedAttemptTraceBytes?: number
+  // host-only bound the caps clamp to; absent means the standard ceiling
+  readonly ceiling?: RuntimeObservationCapsV1
 }
 
 export const DEFAULT_RUNTIME_OBSERVATION_CAPS: RuntimeObservationCapsV1 =
@@ -592,7 +594,7 @@ export const DEFAULT_RUNTIME_OBSERVATION_CAPS: RuntimeObservationCapsV1 =
 // its bytes allow about 64 per slot & two such snapshots per cell
 export const MAX_RUNTIME_OBSERVATION_CAPS: RuntimeObservationCapsV1 =
   Object.freeze({
-    listItemsPerList: 100_000,
+    listItemsPerList: 150_000,
     scalarSlotsPerSnapshot: 4_000_000,
     scalarBytesPerValue: 256 * 1024,
     snapshotBytes: 256 * 1024 * 1024,
@@ -622,8 +624,70 @@ export function isRuntimeObservationOverflowError(
   return error instanceof RuntimeObservationOverflowError
 }
 
+// the ceiling a host derives from its resolved admission limits so a whole admitted project snapshots; standard
+// limits give MAX_RUNTIME_OBSERVATION_CAPS & larger ones keep about 64 bytes per slot & two snapshots per cell
+export function runtimeObservationCeilingV1(
+  limits: Readonly<{
+    maxListItemsPerList: number
+    maxRuntimeScalarSlots: number
+  }>
+): RuntimeObservationCapsV1
+{
+  for (const value of [
+    limits.maxListItemsPerList,
+    limits.maxRuntimeScalarSlots,
+  ])
+    if (!Number.isSafeInteger(value) || value < 1)
+      throw new RangeError('observation ceilings need positive safe integers')
+  const max = MAX_RUNTIME_OBSERVATION_CAPS
+  const snapshotBytes = Math.max(
+    max.snapshotBytes,
+    64 * limits.maxRuntimeScalarSlots
+  )
+  return Object.freeze({
+    ...max,
+    listItemsPerList: Math.max(
+      max.listItemsPerList,
+      limits.maxListItemsPerList
+    ),
+    scalarSlotsPerSnapshot: Math.max(
+      max.scalarSlotsPerSnapshot,
+      limits.maxRuntimeScalarSlots
+    ),
+    snapshotBytes,
+    traceBytesPerCell: Math.max(max.traceBytesPerCell, 2 * snapshotBytes),
+    traceBytesPerAttempt: Math.max(max.traceBytesPerAttempt, 2 * snapshotBytes),
+  })
+}
+
+// check a host ceiling before trusting it, since a missing or nonnumeric key would disable that cap;
+// absent gives the standard ceiling
+export function validateRuntimeObservationCeilingV1(
+  ceiling?: RuntimeObservationCapsV1
+): RuntimeObservationCapsV1
+{
+  if (ceiling === undefined) return MAX_RUNTIME_OBSERVATION_CAPS
+  if (ceiling === null || typeof ceiling !== 'object')
+    throw new RangeError('an observation ceiling must be one caps object')
+  const checked: Record<string, number> = {}
+  for (const key of Object.keys(
+    MAX_RUNTIME_OBSERVATION_CAPS
+  ) as (keyof RuntimeObservationCapsV1)[])
+  {
+    const value = ceiling[key]
+    if (!Number.isSafeInteger(value) || value < 1)
+      throw new RangeError(
+        `observation ceiling ${key} must be a positive safe integer`
+      )
+    checked[key] = value
+  }
+  return Object.freeze(checked as unknown as RuntimeObservationCapsV1)
+}
+
+// requests only choose caps below the ceiling, which defaults to the standard one & only a host widens
 export function clampRuntimeObservationCaps(
-  requested: Partial<RuntimeObservationCapsV1>
+  requested: Partial<RuntimeObservationCapsV1>,
+  ceiling: RuntimeObservationCapsV1 = MAX_RUNTIME_OBSERVATION_CAPS
 ): RuntimeObservationCapsV1
 {
   const keys = Object.keys(
@@ -638,7 +702,7 @@ export function clampRuntimeObservationCaps(
       typeof value === 'number' && Number.isSafeInteger(value) && value > 0
         ? value
         : fallback
-    clamped[key] = Math.min(chosen, MAX_RUNTIME_OBSERVATION_CAPS[key])
+    clamped[key] = Math.min(chosen, ceiling[key])
   }
   return Object.freeze(clamped as unknown as RuntimeObservationCapsV1)
 }

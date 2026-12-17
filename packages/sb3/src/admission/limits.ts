@@ -20,13 +20,20 @@ export const DEFAULT_SB3_LIMITS: Readonly<Sb3Limits> = Object.freeze({
   maxTotalAssetBytes: 100 * 1024 * 1024,
 })
 
-// the most an edit admission or a workspace build may raise each limit to
+// the most an edit admission or a workspace build may raise each limit to; the entries fit a project of many zones
+// (msis3's four zones hold 85k), which packs w/ a zip64 end record past 65,534 (io/pack.ts)
 export const HARD_SB3_LIMITS: Readonly<Sb3Limits> = Object.freeze({
   maxCompressedBytes: 512 * 1024 * 1024,
-  maxEntries: 64_000,
+  maxEntries: 400_000,
   maxProjectJsonBytes: 128 * 1024 * 1024,
   maxAssetBytes: 25 * 1024 * 1024,
   maxTotalAssetBytes: 1024 * 1024 * 1024,
+})
+
+// only a host running a large project may opt into the larger final json budget
+export const LARGE_PROJECT_SB3_LIMITS = Object.freeze({
+  ...HARD_SB3_LIMITS,
+  maxProjectJsonBytes: 256 * 1024 * 1024,
 })
 
 function assertLimit(
@@ -55,15 +62,20 @@ export function resolveSb3Limits(opts: Sb3LimitOptions = {}): Sb3Limits
 }
 
 export function resolveHardBoundedSb3Limits(
-  opts: Sb3LimitOptions = {}
+  opts: Sb3LimitOptions = {},
+  resourceProfile?: import('../edit-admission/edit-admission-limits.js').ResourceProfileNameV1
 ): Sb3Limits
 {
+  const ceiling =
+    resourceProfile === 'large-project'
+      ? LARGE_PROJECT_SB3_LIMITS
+      : HARD_SB3_LIMITS
   const limits = resolveSb3Limits(opts)
   for (const key of Object.keys(limits) as Array<keyof Sb3Limits>)
   {
-    if (limits[key] > HARD_SB3_LIMITS[key])
+    if (limits[key] > ceiling[key])
     {
-      throw new RangeError(`${key} cannot exceed ${HARD_SB3_LIMITS[key]}`)
+      throw new RangeError(`${key} cannot exceed ${ceiling[key]}`)
     }
   }
   return limits

@@ -6,14 +6,18 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "24.x"
   },
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b && npm run typecheck:browser && npm run typecheck:scripts && npm run build:browser",
-    "build:authoritative": "tsc -b --force && npm run typecheck:browser && npm run typecheck:scripts && npm run build:browser",
+    "setup": "node --experimental-strip-types scripts/tools/setup.ts",
+    "doctor": "node --import tsx scripts/tools/doctor.ts",
+    "python:catalog": "node --import tsx scripts/python/catalog.ts",
+    "python:check": "npm run python:catalog -- --check && uv run --locked python -B -m unittest discover -s tests/python && uv run --locked python examples/python-starter/starter.py",
+    "build": "tsc -b && npm run typecheck:browser && npm run typecheck:scripts && npm run build:browser && npm run doctor -- --stamp",
+    "build:authoritative": "tsc -b --force && npm run typecheck:browser && npm run typecheck:scripts && npm run build:browser && npm run doctor -- --stamp",
     "build:browser": "node scripts/build/build-browser.mjs",
     "typecheck": "tsc -b && npm run typecheck:browser && npm run typecheck:scripts",
     "typecheck:browser": "tsc -p packages/runner/tsconfig.browser.json",

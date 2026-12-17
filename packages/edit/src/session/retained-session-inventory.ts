@@ -5,6 +5,7 @@ import {
   DEFAULT_EDIT_ADMISSION_LIMITS,
   HARD_EDIT_ADMISSION_LIMITS,
   scanStrictJson,
+  type ResourceProfileNameV1,
 } from '@scratch-agent/sb3'
 import { sha256Hex } from '@scratch-agent/sb3/crypto-node'
 
@@ -186,6 +187,8 @@ function closedStateV1(
 
 export async function inventoryRetainedEditSessionsV1(input: {
   readonly artifactStore: EditArtifactStorePort
+  // the host profile the retained sessions ran under; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }): Promise<RetainedEditSessionInventoryV1>
 {
   const entries = await input.artifactStore.listImmutable('sessions')
@@ -319,6 +322,7 @@ export async function inventoryRetainedEditSessionsV1(input: {
       sessionKey,
       boundChangeContract: retainedBound.value,
       transactionExecutor: new ProductionTransactionExecutorV1(),
+      resourceProfile: input.resourceProfile,
     })
     if (!replay.ok)
       return refuse(

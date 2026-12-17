@@ -6,21 +6,41 @@ import { join, resolve } from 'node:path'
 
 import {
   createEditArtifactStoreHostAdapter,
+  DurableArtifactStoreError,
+  editResourceProfileV1,
   isPathWithinRootV1,
 } from '@scratch-agent/eval'
 
-import { replayEditSessionV1 } from '../index.js'
+import type { ResourceProfileNameV1 } from '@scratch-agent/sb3'
+
 import type {
   BoundChangeContractV1,
   EditArtifactEntryV1,
   EditArtifactStorePort,
   ReplayEditSessionResultV1,
 } from '../index.js'
+import { ProductionTransactionExecutorV1 } from '../transaction/production-transaction.js'
+import { verifyEditSessionReplayV1 } from './replay.js'
+
+// the frozen store quota is the host profile's phase 8 server & session table
+export function editArtifactStoreQuotaV1(
+  resourceProfile: ResourceProfileNameV1 | undefined
+)
+{
+  const policy = editResourceProfileV1(resourceProfile).resourcePolicy
+  return {
+    maxBytes: policy.editProjectArtifactBytesPerServer,
+    maxEntryBytes: policy.editArtifactBytesPerSession,
+    maxEntries: 100_000,
+  }
+}
 
 interface SemanticEditReplayOptionsV1
 {
   readonly runRoot: string
   readonly outRoot?: string
+  // the host profile the run's sessions ran under; absent is standard
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 interface SemanticEditReplaySessionV1
@@ -35,6 +55,7 @@ interface SemanticEditReplaySessionV1
   readonly certificates: number
   readonly exports: number
   readonly publishedSha256: string | null
+  readonly publishedByteLength: number | null
   readonly exportReceiptSha256: string | null
   readonly reconstructedExternalObservations: number
   readonly reportComplete: boolean
@@ -337,9 +358,26 @@ export async function replaySemanticEditRunV1(
   if (outRoot !== null && isPathWithinRootV1(runRoot, outRoot))
     throw new Error('--out may not write inside the run root being replayed')
   const createdAt = new Date().toISOString()
-  const host = createEditArtifactStoreHostAdapter(runRoot, {
-    mode: 'read-only',
-  })
+  let host
+  try
+  {
+    host = createEditArtifactStoreHostAdapter(runRoot, {
+      mode: 'read-only',
+      ...editArtifactStoreQuotaV1(options.resourceProfile),
+    })
+  }
+  catch (error)
+  {
+    if (
+      error instanceof DurableArtifactStoreError &&
+      error.code === 'invalid-quota'
+    )
+      throw new Error(
+        'edit.resource_profile_mismatch: retained store quota differs from the selected profile',
+        { cause: error }
+      )
+    throw error
+  }
   const capability = await host.capability()
   const guarded = new ReadOnlyReplayStoreV1(host)
   const sessionKeys = await retainedSessionKeysV1(guarded)
@@ -354,10 +392,12 @@ export async function replaySemanticEditRunV1(
         `sessions/${sessionKey}/authority/bound-change-contract.json`
       )
     )
-    const result = await replayEditSessionV1({
+    const result: ReplayEditSessionResultV1 = await verifyEditSessionReplayV1({
       artifactStore: guarded,
       sessionKey,
       boundChangeContract,
+      transactionExecutor: new ProductionTransactionExecutorV1(),
+      resourceProfile: options.resourceProfile,
     })
     const identities = await retainedIdentitySetsV1(guarded, sessionKey)
     sessions.push({
@@ -371,6 +411,7 @@ export async function replaySemanticEditRunV1(
       certificates: result.verifiedCertificateCount,
       exports: result.verifiedExportCount,
       publishedSha256: result.publishedSha256,
+      publishedByteLength: result.publishedByteLength,
       exportReceiptSha256: result.exportReceiptSha256,
       reconstructedExternalObservations:
         result.reconstructedExternalObservations,

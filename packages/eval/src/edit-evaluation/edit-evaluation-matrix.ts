@@ -2,10 +2,22 @@
 // reserve the complete bounded lane/scenario/side evaluation matrix before any dispatch
 
 import {
+  DEFAULT_PHASE_8_RESOURCE_POLICY,
+  HARD_MAXIMUM_PHASE_8_RESOURCE_POLICY,
   resolvePhase8ResourcePolicy,
   type LaneRequirementV1,
 } from '@scratch-agent/ir/edit'
-import { MAX_TEMPORAL_BYTES } from '@scratch-agent/runner'
+import {
+  MAX_TEMPORAL_BYTES,
+  runtimeObservationCeilingV1,
+  type RuntimeObservationCapsV1,
+} from '@scratch-agent/runner'
+import {
+  resolveEditAdmissionLimits,
+  resourceProfileV1,
+  type EditAdmissionLimits,
+  type ResourceProfileNameV1,
+} from '@scratch-agent/sb3'
 
 import {
   editRuntimeHashV1,
@@ -13,6 +25,68 @@ import {
 } from './edit-scenario-lowering.js'
 
 export type EditEvaluationLaneV1 = LaneRequirementV1['lane']
+
+type Phase8ResourcePolicyV1 = typeof DEFAULT_PHASE_8_RESOURCE_POLICY
+
+// only the host selects a profile. keep standard budgets identical for replay.
+export interface EditResourceProfileV1
+{
+  readonly name: ResourceProfileNameV1
+  // the edit admission budget every semantic-edit preflight admits under
+  readonly editLimits: Readonly<EditAdmissionLimits>
+  // the runtime observation ceiling evaluation, its validation & replay share
+  readonly observationCeiling: RuntimeObservationCapsV1
+  // the phase 8 quota table; contract & plan overrides only lower it
+  readonly resourcePolicy: Phase8ResourcePolicyV1
+}
+
+// elevated profiles size the cell trace from their observation ceiling & keep
+// the frozen table's 4x chain from cell trace to attempt, session & server store
+function elevatedResourcePolicyV1(
+  ceiling: RuntimeObservationCapsV1
+): Phase8ResourcePolicyV1
+{
+  const cellTraceBytes = Math.max(
+    HARD_MAXIMUM_PHASE_8_RESOURCE_POLICY.structuredRuntimeTraceBytesPerLaneScenarioSide,
+    ceiling.traceBytesPerCell
+  )
+  const attemptTraceBytes = 4 * cellTraceBytes
+  const sessionArtifactBytes = 4 * attemptTraceBytes
+  return Object.freeze({
+    ...DEFAULT_PHASE_8_RESOURCE_POLICY,
+    structuredRuntimeTraceBytesPerLaneScenarioSide: cellTraceBytes,
+    structuredRuntimeTraceBytesPerEvaluationAttempt: attemptTraceBytes,
+    editArtifactBytesPerSession: sessionArtifactBytes,
+    editProjectArtifactBytesPerServer: 4 * sessionArtifactBytes,
+  })
+}
+
+const EDIT_RESOURCE_PROFILES_V1 = new Map<
+  ResourceProfileNameV1,
+  EditResourceProfileV1
+>()
+
+export function editResourceProfileV1(
+  name: ResourceProfileNameV1 = 'standard'
+): EditResourceProfileV1
+{
+  const cached = EDIT_RESOURCE_PROFILES_V1.get(name)
+  if (cached !== undefined) return cached
+  const profile = resourceProfileV1(name)
+  const editLimits = Object.freeze(resolveEditAdmissionLimits({}, name))
+  const observationCeiling = runtimeObservationCeilingV1(editLimits)
+  const resolved = Object.freeze({
+    name: profile.name,
+    editLimits,
+    observationCeiling,
+    resourcePolicy:
+      profile.name === 'standard'
+        ? DEFAULT_PHASE_8_RESOURCE_POLICY
+        : elevatedResourcePolicyV1(observationCeiling),
+  })
+  EDIT_RESOURCE_PROFILES_V1.set(profile.name, resolved)
+  return resolved
+}
 
 // projectPreflight runs once per artifact & is charged separately from the
 // lane/scenario/side matrix, exactly as the quota table accounts for it
@@ -76,6 +150,8 @@ interface EditEvaluationMatrixRequestV1
   // when no baseline artifact participates
   readonly artifactSides: readonly EditEvaluationSideV1[]
   readonly limitOverrides?: Record<string, number>
+  // host-only; never read from a contract, plan or retained evidence
+  readonly resourceProfile?: ResourceProfileNameV1
 }
 
 function sidesFor(
@@ -111,7 +187,10 @@ export function reserveEditEvaluationMatrixV1(
   request: EditEvaluationMatrixRequestV1
 ): EditEvaluationMatrixReservationV1
 {
-  const policy = resolvePhase8ResourcePolicy(request.limitOverrides ?? {})
+  const policy = resolvePhase8ResourcePolicy(
+    request.limitOverrides ?? {},
+    editResourceProfileV1(request.resourceProfile).resourcePolicy
+  )
   const cellLimit = policy.laneSideScenarioCellsPerEvaluationAttempt
   const scenarioLimit = policy.scenarioPoliciesPerEvaluationPlan
   const attemptTraceBytes =

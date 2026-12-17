@@ -13,6 +13,7 @@ import {
   type RenderedPageOpeningLeaseV1,
 } from '../browser/browser-host.js'
 import { hashRunnerJson } from '../observation/observation-host.js'
+import { validateRuntimeObservationCeilingV1 } from '../observation/observation.js'
 import { decodeRuntimePngRgbaV1 } from '../observation/png-decode.js'
 import {
   PROFILE_VISUAL_CAPTURE_DEFAULTS_V1,
@@ -28,6 +29,7 @@ import { validateRuntimeExecutionProfileV1 } from './execution-profile.js'
 import { DEVELOPMENT_CHRONOLOGY_POLICY_V2 } from './input-policy.js'
 import {
   PROFILE_BROWSER_LIMITS_V1,
+  profileStartupBudgetMsV1,
   type OpenProfileBrowserEngineOptionsV1,
   type ProfileBrowserEngineV1,
   type ProfileAppliedInputEventV2,
@@ -76,6 +78,9 @@ export async function openProfileBrowserEngineV1(
   )
     throw new Error('invalid browser input mode or visibility')
   const limits = resolveLimits(options.limits)
+  const observationCeiling = validateRuntimeObservationCeilingV1(
+    options.observationCeiling
+  )
   const seed = options.seed ?? 12345
   const fixedDateMs = options.fixedDateMs ?? 1700000000000
   if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(fixedDateMs))
@@ -83,7 +88,10 @@ export async function openProfileBrowserEngineV1(
   const sb3 = Uint8Array.from(options.sb3)
   const sourceSha256 = createHash('sha256').update(sb3).digest('hex')
   const admitted = await unpackSb3(sb3, {
-    limits: resolveHardBoundedSb3Limits(options.archiveLimits),
+    limits: resolveHardBoundedSb3Limits(
+      options.archiveLimits,
+      options.resourceProfile
+    ),
   })
   const json = JSON.parse(admitted.projectJsonText) as ProjectJson
   const targets = json.targets.map((target, targetIndex) => ({
@@ -791,15 +799,20 @@ export async function openProfileBrowserEngineV1(
           new Error('profile browser opening cancelled')
         )
       }
-      hardDeadline = setTimeout(() =>
+      const startupMs = profileStartupBudgetMsV1(options.resourceProfile)
+      const expire = (reason: string) =>
       {
-        terminationIssue = 'runtime duration budget exhausted'
-        lastStatus = {
-          ...lastStatus,
-          issue: terminationIssue,
-        }
+        terminationIssue = reason
+        lastStatus = { ...lastStatus, issue: reason }
         void engine!.close().catch(() => undefined)
-      }, limits.maxDurationMs)
+      }
+      hardDeadline = setTimeout(
+        expire,
+        startupMs ?? limits.maxDurationMs,
+        startupMs
+          ? 'browser startup budget exhausted'
+          : 'runtime duration budget exhausted'
+      )
       await page.exposeFunction(
         '__projectDebugControl',
         async (control: string) =>
@@ -836,6 +849,7 @@ export async function openProfileBrowserEngineV1(
         fixedDateMs,
         limits,
         targets,
+        observationCeiling,
       })
       page.on('close', () =>
       {
@@ -861,8 +875,17 @@ export async function openProfileBrowserEngineV1(
       if (options.signal?.aborted || closing)
         throw (
           options.signal?.reason ??
-          new Error('profile browser opening cancelled')
+          new Error(terminationIssue ?? 'profile browser opening cancelled')
         )
+      if (startupMs)
+      {
+        clearTimeout(hardDeadline)
+        hardDeadline = setTimeout(
+          expire,
+          limits.maxDurationMs,
+          'runtime duration budget exhausted'
+        )
+      }
       resolveReady(engine)
       await done
     }

@@ -8,6 +8,7 @@ import {
   type AudioPipelineLimitsV1,
   type ConfiguredAudioDecoderV1,
   type EditAdmissionLimits,
+  type ResourceProfileNameV1,
   type Sb3Limits,
 } from '@scratch-agent/sb3'
 import type { AuthoringRuntimeIdentityV2 } from '@scratch-agent/eval'
@@ -37,6 +38,17 @@ export const HARD_AUTHORING_WORKSPACE_LIMITS_V1 = Object.freeze({
   maxTotalSourceBytes: HARD_WORKSPACE_BUILD_LIMITS_V2.maximumSourceBytes,
   maxRetainedBytes: 8 * 1024 * 1024 * 1024,
 })
+
+// standard keeps ordinary limits; elevated profiles grant the hard workspace
+// caps & 8 GiB retention so their worker reservations fit unless lowered
+export function authoringWorkspaceDefaultLimitsV1(
+  profile: ResourceProfileNameV1 = 'standard'
+): Readonly<AuthoringWorkspaceLimitsV1>
+{
+  return profile === 'standard'
+    ? AUTHORING_WORKSPACE_LIMITS_V1
+    : HARD_AUTHORING_WORKSPACE_LIMITS_V1
+}
 
 export interface AuthoringWorkspaceLimitsV1
 {

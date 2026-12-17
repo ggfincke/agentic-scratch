@@ -81,6 +81,10 @@ const definitions = {
       workspaceId: identifier,
       buildId: identifier,
       destinationPath: text,
+      expectedCandidateSha256: {
+        type: 'string',
+        pattern: '^[0-9a-f]{64}$',
+      },
     },
     required: ['workspaceId', 'buildId', 'destinationPath'],
   },

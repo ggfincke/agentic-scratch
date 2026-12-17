@@ -25,7 +25,12 @@ request -> IR + patch engine -> deterministic .sb3 builder
 Cheap oracles run first; the expensive ones (browser render, video/VLM) run only
 when a cheaper lane cannot answer.
 
-The [authoring and development guide](docs/authoring-development.md) covers the
+The [installation guide](docs/installation.md) covers local Node 24, Python
+3.14, Playwright Chromium, and `doctor` verification. The
+[Python SDK guide](docs/python.md) documents the local Python 3.14 authoring,
+inspection, semantic edit, and tape runner APIs (see the
+[Python starter](examples/python-starter/README.md)). The
+[authoring and development guide](docs/authoring-development.md) covers the
 complete standard palette, source manifests, media preparation, both runtime
 profiles, human playtesting, marked replay, and the comparison viewer.
 
@@ -75,7 +80,8 @@ packages/
   edit/     # revisioned semantic editing, evaluation, replay & export
   mcp/      # local stdio project-inspection, edit & repair tools
 eslint-rules/ # repo comment-style lint rules
-scripts/      # suite, repair, benchmark & build entry points
+python/       # local Python 3.14 stdlib-only SDK (scratch_agent)
+scripts/      # suite, repair, benchmark, python & build entry points
 fixtures/     # test .sb3 artifacts
 ```
 
@@ -107,7 +113,7 @@ npm run multimodal-bench      # deterministic multimodal acceptance
 npm run drive-observe-bench   # three-case interactive-session acceptance
 ```
 
-Requires **Node 22+**. ESM throughout; relative imports use explicit `.js`
+Requires **Node 24** (see `.nvmrc`). ESM throughout; relative imports use explicit `.js`
 extensions (NodeNext).
 
 ## Scope & trust boundary

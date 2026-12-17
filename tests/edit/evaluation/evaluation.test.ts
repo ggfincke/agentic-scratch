@@ -2,6 +2,8 @@
 // exact-byte Group G evaluation, certificate lifecycle, & external evidence recovery
 
 import assert from 'node:assert/strict'
+import { EditSessionErrorV1 as BoundaryError } from '@scratch-agent/edit'
+import { DirectEditToolHostV1 } from '../../../packages/mcp/src/edit/edit-host.js'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1441,6 +1443,111 @@ async function prepareRenameSessionV1(
     store,
   }
 }
+
+test('MCP evaluation recovery names the retained attempt & rejects a changed request', async (t) =>
+{
+  const prepared = await prepareRenameSessionV1(t, {
+    entropySeed: 59,
+    requestSuffix: 'recovery-dispatch',
+    hardFailure: new Error('injected deterministic lane crash'),
+  })
+  const session = prepared.session
+  const request = startEvaluationRequestV1(session, 'evaluate-dispatch')
+  const context = { ...invocation(505), boundaryKind: 'mcpStdio' as const }
+  // the fixture imports the session from source, while the host imports the compiled error class
+  const adapter = {
+    sessionId: session.sessionId,
+    get state()
+    {
+      return session.state
+    },
+    get head()
+    {
+      return session.head
+    },
+    retainedOutcomeFactsV1: session.retainedOutcomeFactsV1.bind(session),
+    lookupIdempotentOutcomeV1: session.lookupIdempotentOutcomeV1.bind(session),
+    retainedStatusFactsV1: session.retainedStatusFactsV1.bind(session),
+    async evaluate(...args: Parameters<typeof session.evaluate>)
+    {
+      try
+      {
+        return await session.evaluate(...args)
+      }
+      catch (error)
+      {
+        if (!(error instanceof EditSessionErrorV1)) throw error
+        throw new BoundaryError(
+          error.code,
+          error.message,
+          error.committed,
+          error.context
+        )
+      }
+    },
+  }
+  const host = new DirectEditToolHostV1({
+    semanticAuthorityId: 'standard-v2',
+    principalSha256: HASH_E,
+    realmSha256: HASH_E,
+    lifecycle: { session: () => adapter },
+  } as unknown as ConstructorParameters<typeof DirectEditToolHostV1>[0])
+  const result = (await host.callEditTool(
+    'edit_evaluate',
+    request,
+    context
+  )) as {
+    error: { code: string; safeMessage: string }
+    identity: {
+      sessionId: string
+      attemptId: string
+      postHead: { revisionId: string }
+    }
+  }
+  assert.equal(result.error.code, 'edit.recovery_required')
+  assert.match(result.error.safeMessage, /injected deterministic lane crash/)
+  const attempt = session.lookupIdempotentOutcomeV1({
+    toolName: 'edit_evaluate',
+    requestId: request.requestId,
+    principalSha256: HASH_E,
+  })
+  assert.equal(result.identity.sessionId, session.sessionId)
+  assert.equal(result.identity.attemptId, attempt?.attemptId)
+  assert.equal(result.identity.postHead.revisionId, session.head.revisionId)
+  assert.equal(
+    session.lookupIdempotentOutcomeV1({
+      toolName: 'edit_evaluate',
+      requestId: request.requestId,
+      principalSha256: HASH_E,
+      transportRequest: { ...request, evaluationPlanId: 'different' },
+    }),
+    null
+  )
+
+  let epoch = 1
+  const port = new ProductionEditDeterministicEvaluationPortV1({
+    runnerAvailabilityProbe: {
+      runnerAvailabilityV1: () =>
+        runnerAvailability().map((row) => ({
+          ...row,
+          availabilityEpoch: epoch,
+        })),
+    },
+  })
+  const invalid = {
+    ...prepared.port.requests[0]!,
+    plan: { ...prepared.port.requests[0]!.plan, plan: {} },
+  }
+  await assert.rejects(
+    port.evaluate(invalid as EditDeterministicEvaluationRequestV1)
+  )
+  assert.equal(port.runnerAvailabilityV1()[0]!.availability, 'poisoned')
+  assert.equal(port.runnerAvailabilityV1()[0]!.availabilityEpoch, 2)
+  epoch++
+  assert.equal(port.runnerAvailabilityV1()[0]!.availabilityEpoch, 3)
+  epoch--
+  assert.throws(() => port.runnerAvailabilityV1(), /regressed/)
+})
 
 function startEvaluationRequestV1(session: EditSessionV1, requestId: string)
 {

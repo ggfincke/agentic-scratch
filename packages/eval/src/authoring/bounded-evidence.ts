@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import {
   resolveEditAdmissionLimits,
   type EditAdmissionLimits,
+  type ResourceProfileNameV1,
 } from '@scratch-agent/sb3'
 import {
   canonicalJsonBytesV1,
@@ -28,10 +29,15 @@ const CATALOG_KEYS = [
 ] as const
 
 // the edit-admission keys a build's resolved limits may raise for its traces
-export type AuthoringTraceLimitOptionsV1 = Partial<
+export type AuthoringTraceLimitOptionsV1 = {
+  readonly resourceProfile?: ResourceProfileNameV1
+} & Partial<
   Pick<
     EditAdmissionLimits,
-    'maxJsonNodes' | 'maxMembersPerContainer' | 'maxRuntimeScalarSlots'
+    | 'maxJsonNodes'
+    | 'maxMembersPerContainer'
+    | 'maxRuntimeScalarSlots'
+    | 'maxListItemsPerList'
   >
 >
 
@@ -46,17 +52,20 @@ export function authoringTraceLimitsV1(
   options: AuthoringTraceLimitOptionsV1 = {}
 )
 {
-  const limits = resolveEditAdmissionLimits({
-    ...(options.maxJsonNodes === undefined
-      ? {}
-      : { maxJsonNodes: options.maxJsonNodes }),
-    ...(options.maxMembersPerContainer === undefined
-      ? {}
-      : { maxMembersPerContainer: options.maxMembersPerContainer }),
-    ...(options.maxRuntimeScalarSlots === undefined
-      ? {}
-      : { maxRuntimeScalarSlots: options.maxRuntimeScalarSlots }),
-  })
+  const limits = resolveEditAdmissionLimits(
+    {
+      ...(options.maxJsonNodes === undefined
+        ? {}
+        : { maxJsonNodes: options.maxJsonNodes }),
+      ...(options.maxMembersPerContainer === undefined
+        ? {}
+        : { maxMembersPerContainer: options.maxMembersPerContainer }),
+      ...(options.maxRuntimeScalarSlots === undefined
+        ? {}
+        : { maxRuntimeScalarSlots: options.maxRuntimeScalarSlots }),
+    },
+    options.resourceProfile
+  )
   const snapshotNodes =
     options.maxRuntimeScalarSlots === undefined
       ? 0

@@ -55,6 +55,7 @@ import {
   observationTicks,
   RUNNER_OBSERVATION_SCHEMA_VERSION,
   validateObservationPlan,
+  validateRuntimeObservationCeilingV1,
   type CloneCountSampleV1,
   type DerivedVideoRefV1,
   type MediaFrameRefV1,
@@ -486,18 +487,26 @@ class BrowserEngine implements ScenarioEngine, IdentityBoundScenarioEngine
   async startObservations(): Promise<void>
   {
     if (this.runtimeObservation)
+    {
+      // the page clamps again under the same host ceiling, never a wider one
+      const ceiling = validateRuntimeObservationCeilingV1(
+        this.runtimeObservation.ceiling
+      )
       await this.page.evaluate(
         (input) =>
           window.__spike!.beginRuntimeObservation(
             input.caps,
-            input.carriedAttemptTraceBytes
+            input.carriedAttemptTraceBytes,
+            input.ceiling
           ),
         {
           caps: this.runtimeObservation.caps,
           carriedAttemptTraceBytes:
             this.runtimeObservation.carriedAttemptTraceBytes ?? 0,
+          ceiling,
         }
       )
+    }
     await this.observeCurrentTick()
   }
 
