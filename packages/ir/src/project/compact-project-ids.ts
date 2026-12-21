@@ -21,6 +21,33 @@ const COMPACT_ID_ALPHABET =
 const DECLARATION_KINDS = ['variables', 'lists', 'broadcasts'] as const
 const DECLARATION_FIELD_KEYS = ['VARIABLE', 'LIST', 'BROADCAST_OPTION'] as const
 
+// static block & shadow ids hardcoded in scratch-gui & turbowarp toolboxes
+// colliding w/ these breaks flyout lookups (e.g. sensing_of id "of" at rank 1175)
+export const RESERVED_TOOLBOX_BLOCK_IDS: ReadonlySet<string> = new Set([
+  'answer',
+  'askandwait',
+  'backdropnumbername',
+  'current',
+  'forever',
+  'glidex',
+  'glidey',
+  'loudness',
+  'motion_glideto',
+  'movex',
+  'movey',
+  'of',
+  'online',
+  'operator_contains',
+  'repeat_until',
+  'sensing_of_object_menu',
+  'sensing_setdragmode',
+  'setx',
+  'sety',
+  'timer',
+  'wait_until',
+  'while',
+])
+
 export interface CompactProjectIdsOptions
 {
   // shorten target.blocks keys & block refs (default true)
@@ -138,10 +165,10 @@ function allocateIds(
   return assigned
 }
 
-// reserve declaration ids (incl. variable/list palette reporters) & every monitor id against script blocks
+// reserve toolbox ids, declaration ids (incl. palette reporters) & monitor ids against script blocks
 function collectReservedBlockIds(project: ProjectJson): Set<string>
 {
-  const reserved = new Set<string>()
+  const reserved = new Set<string>(RESERVED_TOOLBOX_BLOCK_IDS)
   visitDeclarationRefs(project, (id) =>
   {
     if (typeof id === 'string') reserved.add(id)
@@ -150,13 +177,13 @@ function collectReservedBlockIds(project: ProjectJson): Set<string>
   return reserved
 }
 
-// reserve every block id, kept monitor id & undeclared ref against newly allocated declaration ids
+// reserve toolbox ids, block ids, kept monitor ids & undeclared refs against declaration ids
 function collectReservedDeclarationIds(
   project: ProjectJson,
   declarationKeys: ReadonlySet<string>
 ): Set<string>
 {
-  const reserved = new Set<string>()
+  const reserved = new Set<string>(RESERVED_TOOLBOX_BLOCK_IDS)
   for (const target of project.targets)
   {
     for (const [id, entry] of scratchRecordEntries(target.blocks))
