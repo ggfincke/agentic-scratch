@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import {
+  compactBlockIds,
+  compactDeclarationIds,
   compactProjectIds,
   roundTripSb3,
   verifyProjectIdReferences,
@@ -497,4 +499,36 @@ test('block & comment renames keep a remapped source map linked to the final pro
     [note, section!.commentId]
   )
   assert.equal(remapped.finalSha256, 'final')
+})
+
+test('compaction never assigns or keeps the toolbox id "of"', async () =>
+{
+  // "of" is the 1175th generated id, so 1,200 entries reach it
+  const names = ['of', ...Array.from({ length: 1199 }, (_, i) => `long_${i}`)]
+
+  const crowdedBlocks = broadcastProject(false)
+  for (const id of names)
+    crowdedBlocks.targets[1]!.blocks[id] = makeBlock('motion_ifonedgebounce', {
+      x: 0,
+      y: 0,
+    })
+  const crowdedVariables = broadcastProject(false)
+  for (const id of names) crowdedVariables.targets[1]!.variables[id] = [id, 0]
+
+  // each allocator runs alone, so neither can lean on the other's reservations
+  const blocks = compactBlockIds(crowdedBlocks).project
+  const variables = compactDeclarationIds(crowdedVariables).project
+  assert.equal('of' in blocks.targets[1]!.blocks, false)
+  assert.equal('of' in variables.targets[1]!.variables, false)
+
+  for (const project of [blocks, variables])
+  {
+    assert.deepEqual(verifyProjectIdReferences(project), [])
+    const packed = await packSb3(
+      JSON.stringify(project),
+      [SVG_ASSET],
+      PACK_OPTS
+    )
+    assert.equal((await roundTripSb3(packed)).lossless, true)
+  }
 })
