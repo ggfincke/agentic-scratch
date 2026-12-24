@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto'
 
-export const PINNED_VM_VERSION = '15.1.0'
+export const PINNED_VM_VERSION = '15.1.1'
 export const PINNED_SCRATCH_AUDIO_VERSION = '2.0.268'
 export const WARP_TIME_MS = 500
 

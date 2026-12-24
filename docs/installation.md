@@ -8,7 +8,7 @@ workbench CLI and MCP workflows.
 
 ## Prerequisites
 
-- **Node.js 24** (pinned in `.nvmrc`) with its bundled `npm`.
+- **Node.js 24.15 or later in the 24 line** (pinned in `.nvmrc`) with its bundled `npm`.
 - **uv** with **Python 3.14** (pinned in `.python-version`, `pyproject.toml`,
   and `uv.lock`) for the local editable `scratch-agent` Python package.
 - **Native C/C++ build tools** (macOS Xcode Command Line Tools or Linux

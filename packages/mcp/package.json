@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@scratch-agent/edit": "*",
     "@scratch-agent/eval": "*",
     "@scratch-agent/runner": "*",
