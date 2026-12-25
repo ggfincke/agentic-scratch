@@ -79,19 +79,68 @@ interface UidCloneOrigin
 {
   readonly parentSerial: number
   readonly parentVersion: number
+  readonly counter: number
   readonly used: string[]
   readonly generated: string[]
   readonly tombstones: string[]
+}
+
+// an insertion-ordered set that only grows, so a copy can share its members: the first `size` of the shared set, then
+// its own; a copy of a copy is flat, so lookups never chain
+class GrowingIdSet
+{
+  private readonly own = new Map<string, number>()
+
+  constructor(
+    ids: Iterable<string> = [],
+    private readonly shared?: {
+      readonly ids: ReadonlyMap<string, number>
+      readonly size: number
+    }
+  )
+  {
+    for (const id of ids) this.add(id)
+  }
+
+  has(id: string): boolean
+  {
+    if (this.own.has(id)) return true
+    const at = this.shared?.ids.get(id)
+    return at !== undefined && at < this.shared!.size
+  }
+
+  add(id: string): void
+  {
+    if (!this.has(id)) this.own.set(id, this.own.size)
+  }
+
+  copy(): GrowingIdSet
+  {
+    return this.shared === undefined
+      ? new GrowingIdSet([], { ids: this.own, size: this.own.size })
+      : new GrowingIdSet(this)
+  }
+
+  *[Symbol.iterator](): IterableIterator<string>
+  {
+    if (this.shared !== undefined)
+      for (const [id, at] of this.shared.ids)
+      {
+        if (at >= this.shared.size) break
+        yield id
+      }
+    yield* this.own.keys()
+  }
 }
 
 let nextUidsSerial = 0
 
 export class Uids
 {
-  private used: Set<string>
-  private generatedReservations: Set<string>
+  private used: GrowingIdSet
+  private generatedReservations: GrowingIdSet
   private pendingReservations: Set<string>
-  private tombstones: Set<string>
+  private tombstones: GrowingIdSet
   private counter: number
   private readonly serial = nextUidsSerial++
   // bumped by every mutation, so a commit can tell its clone's parent is unchanged since the copy
@@ -100,10 +149,10 @@ export class Uids
 
   constructor(used: Iterable<string> = [])
   {
-    this.used = new Set(used)
-    this.generatedReservations = new Set()
+    this.used = new GrowingIdSet(used)
+    this.generatedReservations = new GrowingIdSet()
     this.pendingReservations = new Set()
-    this.tombstones = new Set()
+    this.tombstones = new GrowingIdSet()
     this.counter = 0
   }
 
@@ -178,16 +227,17 @@ export class Uids
   clone(): Uids
   {
     const copy = new Uids()
-    copy.used = new Set(this.used)
-    copy.generatedReservations = new Set(this.generatedReservations)
+    copy.used = this.used.copy()
+    copy.generatedReservations = this.generatedReservations.copy()
     copy.pendingReservations = new Set(
       [...this.pendingReservations].sort(compareText)
     )
-    copy.tombstones = new Set(this.tombstones)
+    copy.tombstones = this.tombstones.copy()
     copy.counter = this.counter
     copy.origin = {
       parentSerial: this.serial,
       parentVersion: this.version,
+      counter: this.counter,
       used: [],
       generated: [],
       tombstones: [],
@@ -206,6 +256,26 @@ export class Uids
       ),
       pendingReservationIds: [...this.pendingReservations].sort(compareText),
       tombstonedIds: [...this.tombstones].sort(compareText),
+    }
+  }
+
+  // the snapshot this clone's parent had at the copy
+  // * only for a clone that has done nothing but allocate (next), which adds IDs & never moves an earlier one
+  snapshotAtClone(): UidSnapshot
+  {
+    const origin = this.origin
+    if (origin === undefined)
+      throw new Error('only a cloned UID allocator has a parent snapshot')
+    const since = new Set(origin.used)
+    const before = (ids: Iterable<string>): string[] =>
+      [...ids].filter((id) => !since.has(id)).sort(compareText)
+    return {
+      version: UID_ALLOCATOR_VERSION,
+      counter: origin.counter,
+      usedIds: before(this.used),
+      generatedReservationIds: before(this.generatedReservations),
+      pendingReservationIds: before(this.pendingReservations),
+      tombstonedIds: before(this.tombstones),
     }
   }
 
@@ -317,7 +387,7 @@ export class Uids
   // a set's members in the order the snapshot round trip clone left them: the members copied at the clone sorted, then
   // those added since; an allocator that is no clone keeps its own order
   private cloneOrder(
-    set: ReadonlySet<string>,
+    set: GrowingIdSet,
     added: readonly string[] | undefined
   ): Iterable<string>
   {

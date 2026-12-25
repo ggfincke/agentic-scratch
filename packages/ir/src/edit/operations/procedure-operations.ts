@@ -273,10 +273,16 @@ export interface ProcedureRecordV1
 export function standardProcedureScopeFromRecordV2(
   project: ProjectIR,
   targetIndex: number,
-  proccode: string
+  proccode: string,
+  definitions?: ProcedureDefinitionsByProccodeV1
 ): StandardProcedureScopeV2
 {
-  const record = resolveProcedureRecordV1(project, targetIndex, proccode)
+  const record = resolveProcedureRecordV1(
+    project,
+    targetIndex,
+    proccode,
+    definitions
+  )
   const prototype = blockEntry(
     targetAt(project, targetIndex),
     record.prototypeBlockId
@@ -342,7 +348,11 @@ export function assertStandardProcedureGraphOwnershipV2(
 ): void
 {
   const collect = (source: ProjectIR) =>
-    procedureEntityEvidenceSetV1(source).map((entry) =>
+  {
+    const definitions = source.json.targets.map((target) =>
+      procedureDefinitionsByProccodeV1(target)
+    )
+    return procedureEntityEvidenceSetV1(source).map((entry) =>
     {
       let scope: StandardProcedureScopeV2 | undefined
       try
@@ -350,7 +360,8 @@ export function assertStandardProcedureGraphOwnershipV2(
         scope = standardProcedureScopeFromRecordV2(
           source,
           entry.targetIndex,
-          entry.proccode
+          entry.proccode,
+          definitions[entry.targetIndex]
         )
       }
       catch (error)
@@ -385,6 +396,7 @@ export function assertStandardProcedureGraphOwnershipV2(
         ),
       }
     })
+  }
   const scopes = collect(project)
   const priorScopes = previousProject ? collect(previousProject) : []
   const ownership = (
@@ -582,18 +594,28 @@ function blockEntry(target: Target, blockId: string): Block
   return entry as Block
 }
 
-// resolve the definition/prototype pair for a proccode inside one target; the
-// frozen precedence is definition input -> prototype mutation, exact match only
-export function resolveProcedureRecordV1(
-  project: ProjectIR,
-  targetIndex: number,
-  proccode: string
-): ProcedureRecordV1
+type ProcedureDefinitionsByProccodeV1 = ReadonlyMap<
+  string,
+  readonly {
+    readonly definitionBlockId: string
+    readonly prototypeBlockId: string
+    readonly mutation: Mutation
+  }[]
+>
+
+// every procedure definition of a target by proccode, in block order, from one scan of its blocks
+function procedureDefinitionsByProccodeV1(
+  target: Target
+): ProcedureDefinitionsByProccodeV1
 {
-  const target = project.json.targets[targetIndex]
-  if (!target)
-    procedureError('edit.invalid_owner', `target ${targetIndex} is absent`)
-  const matches: ProcedureRecordV1[] = []
+  const definitions = new Map<
+    string,
+    {
+      definitionBlockId: string
+      prototypeBlockId: string
+      mutation: Mutation
+    }[]
+  >()
   for (const [definitionBlockId, entry] of Object.entries(target.blocks))
   {
     if (!entry || Array.isArray(entry)) continue
@@ -605,21 +627,49 @@ export function resolveProcedureRecordV1(
     const prototype = scratchRecordValue(target.blocks, prototypeBlockId)
     if (!prototype || Array.isArray(prototype)) continue
     const mutation = (prototype as Block).mutation
-    if (!mutation || mutation.proccode !== proccode) continue
-    const argumentIds = parseMutationArray(mutation.argumentids) ?? []
-    const argumentNames = parseMutationArray(mutation.argumentnames) ?? []
-    const argumentDefaults = parseMutationArray(mutation.argumentdefaults) ?? []
-    matches.push({
+    if (typeof mutation?.proccode !== 'string') continue
+    const found = { definitionBlockId, prototypeBlockId, mutation }
+    const same = definitions.get(mutation.proccode)
+    if (same) same.push(found)
+    else definitions.set(mutation.proccode, [found])
+  }
+  return definitions
+}
+
+// resolve the definition/prototype pair for a proccode inside one target; the
+// frozen precedence is definition input -> prototype mutation, exact match only
+// * definitions is the target's own index, for a caller resolving many procedures of an unchanging target
+export function resolveProcedureRecordV1(
+  project: ProjectIR,
+  targetIndex: number,
+  proccode: string,
+  definitions?: ProcedureDefinitionsByProccodeV1
+): ProcedureRecordV1
+{
+  const target = project.json.targets[targetIndex]
+  if (!target)
+    procedureError('edit.invalid_owner', `target ${targetIndex} is absent`)
+  const matches = (
+    (definitions ?? procedureDefinitionsByProccodeV1(target)).get(proccode) ??
+    []
+  ).map(
+    ({ definitionBlockId, prototypeBlockId, mutation }): ProcedureRecordV1 => ({
       targetIndex,
       definitionBlockId,
       prototypeBlockId,
       proccode,
       warp: decodeProcedureWarpV1(mutation.warp).warp ?? false,
-      argumentIds: Object.freeze(argumentIds),
-      argumentNames: Object.freeze(argumentNames),
-      argumentDefaults: Object.freeze(argumentDefaults),
+      argumentIds: Object.freeze(
+        parseMutationArray(mutation.argumentids) ?? []
+      ),
+      argumentNames: Object.freeze(
+        parseMutationArray(mutation.argumentnames) ?? []
+      ),
+      argumentDefaults: Object.freeze(
+        parseMutationArray(mutation.argumentdefaults) ?? []
+      ),
     })
-  }
+  )
   if (matches.length === 0)
     procedureError(
       'edit.selector_no_match',

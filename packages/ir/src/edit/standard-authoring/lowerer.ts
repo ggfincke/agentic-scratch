@@ -75,7 +75,6 @@ interface State
   readonly context: StandardAuthoringContextV2
   readonly scope: StandardProcedureScopeV2 | undefined
   readonly allocator: Uids
-  readonly before: UidSnapshot
   readonly blocks: Record<string, Block>
   readonly blockIds: string[]
   readonly aliases: Record<string, string>
@@ -147,7 +146,6 @@ function stateFor(
     context,
     scope: procedureScope,
     allocator: project.uids.clone(),
-    before: project.uids.snapshot(),
     blocks: record(),
     blockIds: [],
     aliases: record(),
@@ -258,6 +256,27 @@ function allocate(
   return id
 }
 
+// both allocator snapshots sort every ID in the project, so each is taken only when read
+// * nothing changes a lowering's allocator once it returns, so a late read sees the same IDs
+function allocatorEvidence(
+  state: State
+): StandardLoweredGraphV2['allocatorEvidence']
+{
+  let before: UidSnapshot | undefined
+  let after: UidSnapshot | undefined
+  return {
+    get before()
+    {
+      return (before ??= state.allocator.snapshotAtClone())
+    },
+    get after()
+    {
+      return (after ??= state.allocator.snapshot())
+    },
+    allocatedIds: state.blockIds,
+  }
+}
+
 function evidence(state: State)
 {
   return {
@@ -267,11 +286,7 @@ function evidence(state: State)
     creationKeyByBlockId: state.creationKeys,
     catalogEvidence: STANDARD_AUTHORING_CATALOG_EVIDENCE_V2,
     resolvedEntityReadEvidence: state.reads,
-    allocatorEvidence: {
-      before: state.before,
-      after: state.allocator.snapshot(),
-      allocatedIds: state.blockIds,
-    },
+    allocatorEvidence: allocatorEvidence(state),
     allocatorCandidate: state.allocator,
   }
 }
