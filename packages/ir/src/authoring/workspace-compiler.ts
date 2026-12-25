@@ -562,12 +562,21 @@ function install(
   }
 }
 
+// * lowering starts once every target, declaration & media record is final, so each binding resolves & hashes once
 function resolver(
   bindings: readonly EntityBinding[],
   stageIndex: number,
   project: ProjectIR
 ): (request: CuratedEntityResolutionRequestV1) => CuratedResolvedEntityV1
 {
+  const byLogicalId = new Map<string, EntityBinding[]>()
+  for (const binding of bindings)
+  {
+    const same = byLogicalId.get(binding.logicalId)
+    if (same) same.push(binding)
+    else byLogicalId.set(binding.logicalId, [binding])
+  }
+  const resolved = new Map<EntityBinding, CuratedResolvedEntityV1>()
   return (request) =>
   {
     if (request.reference.refKind !== 'created')
@@ -576,9 +585,8 @@ function resolver(
         'compiler accepts only its own resolved logical references'
       )
     const reference = request.reference
-    const matches = bindings.filter(
+    const matches = (byLogicalId.get(reference.opId) ?? []).filter(
       (binding) =>
-        binding.logicalId === reference.opId &&
         binding.entityKind === request.expectedEntityKind &&
         (binding.entityKind !== 'media' ||
           binding.targetIndex === request.ownerTargetIndex)
@@ -600,6 +608,8 @@ function resolver(
       binding.targetIndex !== request.ownerTargetIndex
     )
       fail(request.semanticPath, 'declaration belongs to another sprite')
+    const known = resolved.get(binding)
+    if (known) return known
     const target = project.json.targets[binding.targetIndex]!
     const record =
       binding.entityKind === 'declaration'
@@ -613,7 +623,7 @@ function resolver(
               (media) => media.name === binding.name
             )
           : { name: target.name, isStage: target.isStage }
-    return {
+    const entity = {
       entityKind: binding.entityKind,
       entitySubtype: binding.subtype,
       displayName: binding.name,
@@ -629,6 +639,8 @@ function resolver(
         record,
       }),
     }
+    resolved.set(binding, entity)
+    return entity
   }
 }
 
