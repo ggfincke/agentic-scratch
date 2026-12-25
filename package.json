@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": "24.x"
+    "node": ">=24.15.0 <25"
   },
   "workspaces": [
     "packages/*"
@@ -120,22 +120,25 @@
     },
     "@scratch/scratch-vm": {
       "uuid": "11.1.1"
+    },
+    "blockly": {
+      "jsdom": "^31.3.0"
     }
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@turbowarp/sb3fix": "^0.5.0",
-    "@types/node": "^24.10.0",
+    "@turbowarp/sb3fix": "^1.0.0",
+    "@types/node": "^24.19.5",
     "esbuild": "^0.28.2",
-    "eslint": "^10.9.0",
-    "eslint-config-prettier": "^10.1.8",
-    "globals": "^17.7.0",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.15.0",
     "parse-sb3-blocks": "^0.5.2",
-    "prettier": "^3.9.0",
-    "prettier-plugin-brace-style": "^0.10.2",
-    "scratch-blocks": "2.1.19",
-    "tsx": "^4.23.12",
+    "prettier": "^3.10.3",
+    "prettier-plugin-brace-style": "^0.10.4",
+    "scratch-blocks": "2.2.27",
+    "tsx": "^4.23.16",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-eslint": "^8.62.0"
+    "typescript-eslint": "^8.77.0"
   }
 }
