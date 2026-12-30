@@ -20,7 +20,7 @@
     }
   },
   "dependencies": {
-    "jszip": "^3.10.1",
+    "jszip": "^3.10.2",
     "pngjs": "7.0.0",
     "scratch-parser": "^6.0.0"
   },

@@ -274,7 +274,7 @@ function add(
     },
     availability: shape === 'menuReporter' ? 'builderOnly' : 'supported',
     preservationOnlyReason: null,
-    evidence: ['pinned-scratch-blocks-2.1.19', 'pinned-scratch-vm-15.1.0'],
+    evidence: ['pinned-scratch-blocks-2.2.27', 'pinned-scratch-vm-15.1.1'],
   })
 }
 
@@ -986,7 +986,7 @@ export const STANDARD_AUTHORING_AUTHORITY_V2 =
   STANDARD_AUTHORING_CATALOG_EVIDENCE_V2
 
 export const PINNED_STANDARD_AUTHORING_AUTHORITY_SHA256_V2 =
-  '0e484c02e0827adeec5916ebcbac6e0ba809c985a08555744832232cb264ea35' as const
+  'cae480bd0d3afce197bd90fdb9c0d31e9588c331cc465e3e8319d26dc300280a' as const
 
 export function getStandardAuthoritySha256V2(): string
 {

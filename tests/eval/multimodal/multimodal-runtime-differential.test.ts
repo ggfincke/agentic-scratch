@@ -300,12 +300,12 @@ test('Multimodal runs and classifies a real rendered runtime differential', asyn
       ({ name, version }) => [name, version]
     ),
     [
-      ['@scratch/scratch-vm', '15.1.0'],
-      ['@scratch/scratch-render', '15.1.0'],
-      ['@scratch/scratch-storage', '15.1.0'],
-      ['@scratch/scratch-svg-renderer', '15.1.0'],
+      ['@scratch/scratch-vm', '15.1.1'],
+      ['@scratch/scratch-render', '15.1.1'],
+      ['@scratch/scratch-storage', '15.1.1'],
+      ['@scratch/scratch-svg-renderer', '15.1.1'],
       ['scratch-audio', '2.0.268'],
-      ['playwright', '1.61.1'],
+      ['playwright', '1.66.1'],
     ]
   )
   for (const component of differential.report.left.runtimeDescriptor

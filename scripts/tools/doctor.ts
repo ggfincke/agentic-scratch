@@ -274,7 +274,10 @@ function checkNode(toolkitRoot: string): DoctorCheck
   const parsedNvmrc = nvmrc !== null ? Number.parseInt(nvmrc, 10) : Number.NaN
   const expectedMajor = Number.isInteger(parsedNvmrc) ? parsedNvmrc : 24
   const parsed = parseNodeVersion(process.version)
-  const ok = parsed.major === expectedMajor
+  // jsdom 31 needs 24.15 or later
+  const ok =
+    parsed.major === expectedMajor &&
+    (expectedMajor !== 24 || parsed.minor >= 15)
   return {
     id: 'node',
     name: `Node.js ${String(expectedMajor)}`,
@@ -282,7 +285,7 @@ function checkNode(toolkitRoot: string): DoctorCheck
     status: ok ? 'ok' : 'fail',
     summary: ok
       ? `Node.js ${process.version} (ABI ${process.versions.modules})`
-      : `Node.js ${process.version} found; Node ${String(expectedMajor)} is required`,
+      : `Node.js ${process.version} found; Node ${String(expectedMajor)}${expectedMajor === 24 ? ' (24.15 or later)' : ''} is required`,
     remediation: ok
       ? null
       : `Switch to Node ${String(expectedMajor)} (pinned in .nvmrc) before running setup or builds.`,

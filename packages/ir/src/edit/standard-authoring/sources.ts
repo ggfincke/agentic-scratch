@@ -58,11 +58,11 @@ export const STANDARD_AUTHORING_PINNED_SOURCES_V2 = deepFreeze([
   },
   {
     path: 'node_modules/scratch-blocks/package.json',
-    sha256: '9f37c5fe26949bd6c0de0a43fd7c1fbeb825e9f47749c2798cb948c06872afd3',
+    sha256: '77951a847922cfcf85964322d1fc011bbd86f9c0bb920dff5979e46eb7062fe8',
   },
   {
     path: 'node_modules/@scratch/scratch-vm/package.json',
-    sha256: '0c91ac3f3d08d99b262ed6cdd850e560c14bc8206b30027510379bd64499d40f',
+    sha256: '183acb9c568d03e4a408f7fd228449c83f14e3af080f691e01f19d5f788675e1',
   },
   {
     path: 'node_modules/scratch-blocks/src/blocks/math.ts',
@@ -105,10 +105,10 @@ export const STANDARD_AUTHORING_PINNED_SOURCES_V2 = deepFreeze([
 export const STANDARD_AUTHORING_PINNED_PACKAGES_V2 = deepFreeze([
   {
     package: 'scratch-blocks',
-    version: '2.1.19',
+    version: '2.2.27',
   },
   {
     package: '@scratch/scratch-vm',
-    version: '15.1.0',
+    version: '15.1.1',
   },
 ] as const)

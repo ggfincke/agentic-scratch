@@ -5,7 +5,7 @@ export const SCRATCH_COMPARISON_POLICY_V1 = Object.freeze({
   schemaVersion: 1,
   id: 'scratch-cast-comparison-v1',
   runtimePackage: '@scratch/scratch-vm',
-  runtimeVersion: '15.1.0',
+  runtimeVersion: '15.1.1',
   runtimeSource: 'src/util/cast.js',
   runtimeSourceSha256:
     'a62f91e1da7c0dd653780b5af073ace608e0cf36f7113e741a8718569cd04c77',
@@ -18,7 +18,7 @@ export const SCRATCH_COMPARISON_POLICY_V1 = Object.freeze({
 
 export function scratchComparisonPolicySha256V1(): string
 {
-  return '70834fd7d285315a8d251d737fad265757aa8dd8a381d82f6d8ce343e92cf013'
+  return '6639ce3df0d32f91077c850008d65efe789244b0bae5cb7e1e420dc82b4d80c5'
 }
 
 function isBlank(value: unknown): boolean
